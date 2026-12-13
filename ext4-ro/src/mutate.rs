@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 X Linux contributors
+//
+//! Namespace mutations: `mkdir`, `symlink`, `hardlink`, `unlink` and `rmdir`.
+//!
+//! The operations keep group/superblock counters, directory link counts and
+//! `bg_used_dirs_count` consistent, and free data/metadata blocks before
+//! releasing the inode. There is no journal and no crash-consistency promise:
+//! a power loss in the middle of an operation can leave the image dirty.
+
+use crate::checksum;
+use crate::device::zeroed_vec;
+use crate::dir;
+use crate::extent::ExtentRun;
+use crate::inode::{EXTENTS_FL, FAST_SYMLINK_MAX, INDEX_FL};
+use crate::write::CreateOptions;
+use crate::{
+    EXT4_LINK_MAX, Error, Ext4, Inode, MAX_SYMLINK_TARGET, WritableBlockDevice, WriteError,
+};
+
+impl<D: WritableBlockDevice> Ext4<D> {
+    /// Create a directory with `.` and `..` entries.
+    ///
+    /// The new inode starts with `links_count == 2`; the parent gains one link
+    /// and one `bg_used_dirs_count` unit.
+    pub fn mkdir(&mut self, path: &str, options: &CreateOptions) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        let (parent, name) = self.prepare_create(path)?;
+        let ino = self.allocate_inode()?;
+        let block_size = self.block_size as usize;
+        let data_block = match self.allocate_block() {
+            Ok(block) => block,
+            Err(error) => {
+                let _ = self.free_inode(ino);
+                return Err(error);
+            }
+        };
+        let mut data = match zeroed_vec(block_size) {
+            Ok(data) => data,
+            Err(error) => {
+                let _ = self.free_block(data_block);
+                let _ = self.free_inode(ino);
+                return Err(error.into());
+            }
+        };
+        let initialized = dir::init_dir_block(
+            &mut data,
+            ino,
+            parent.ino,
+            self.dir_dir_type(),
+            self.superblock.has_metadata_csum(),
+        )
+        .and_then(|()| checksum::dirblock_set(&self.superblock, ino, 0, &mut data));
+        if let Err(error) = initialized {
+            let _ = self.free_block(data_block);
+            let _ = self.free_inode(ino);
+            return Err(error.into());
+        }
+        if let Err(error) = self.write_fs_block(data_block, &data) {
+            let _ = self.free_block(data_block);
+            let _ = self.free_inode(ino);
+            return Err(error.into());
+        }
+        let runs = [ExtentRun {
+            logical: 0,
+            physical: data_block,
+            len: 1,
+        }];
+        let extents = self.extents_enabled();
+        let built = match self.build_map(&runs, extents) {
+            Ok(built) => built,
+            Err(error) => {
+                let _ = self.free_block(data_block);
+                let _ = self.free_inode(ino);
+                return Err(error);
+            }
+        };
+        let blocks = match self.inode_blocks_for(&runs, built.metadata_blocks) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                self.discard_map(&built);
+                let _ = self.free_block(data_block);
+                let _ = self.free_inode(ino);
+                return Err(error);
+            }
+        };
+        let inode = Inode {
+            ino,
+            mode: 0o040000 | (options.mode & 0o7777),
+            uid: options.uid,
+            gid: options.gid,
+            size: block_size as u64,
+            atime: options.time,
+            ctime: options.time,
+            mtime: options.time,
+            dtime: 0,
+            links_count: 2,
+            blocks,
+            flags: if extents { EXTENTS_FL } else { 0 },
+            generation: 0,
+            file_acl: 0,
+            block: built.block,
+            extra_isize: self.new_extra_isize(),
+            projid: 0,
+        };
+        if let Err(error) = self.write_new_inode(ino, &inode) {
+            self.discard_map(&built);
+            let _ = self.free_block(data_block);
+            let _ = self.free_inode(ino);
+            return Err(error.into());
+        }
+        let file_type = match self.dir_type_of(&inode) {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                let _ = self.free_inode_data(&inode);
+                let _ = self.free_inode(ino);
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = self.adjust_inode_links(parent.ino, 1, options.time) {
+            let _ = self.free_inode_data(&inode);
+            let _ = self.free_inode(ino);
+            return Err(error.into());
+        }
+        if let Err(error) = self.adjust_used_dirs(ino, true) {
+            let _ = self.adjust_inode_links(parent.ino, -1, options.time);
+            let _ = self.free_inode_data(&inode);
+            let _ = self.free_inode(ino);
+            return Err(error.into());
+        }
+        if let Err(error) = self.insert_dir_entry(&parent, &name, ino, file_type, options.time) {
+            let _ = self.adjust_used_dirs(ino, false);
+            let _ = self.adjust_inode_links(parent.ino, -1, options.time);
+            let _ = self.free_inode_data(&inode);
+            let _ = self.free_inode(ino);
+            return Err(error);
+        }
+        self.flush()?;
+        Ok(self.inode(ino)?)
+    }
+
+    /// Create a symbolic link.
+    ///
+    /// Targets of at most [`FAST_SYMLINK_MAX`] bytes live inside `i_block`;
+    /// longer targets (up to [`MAX_SYMLINK_TARGET`]) use data blocks.
+    pub fn symlink(
+        &mut self,
+        path: &str,
+        target: &str,
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        if target.is_empty() || target.len() > MAX_SYMLINK_TARGET || target.as_bytes().contains(&0)
+        {
+            return Err(Error::InvalidArgument.into());
+        }
+        let (parent, name) = self.prepare_create(path)?;
+        let ino = self.allocate_inode()?;
+        let inode = match self.build_new_symlink(ino, options, target.as_bytes()) {
+            Ok(inode) => inode,
+            Err(error) => {
+                let _ = self.free_inode(ino);
+                return Err(error);
+            }
+        };
+        let file_type = match self.dir_type_of(&inode) {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                let _ = self.free_inode_data(&inode);
+                let _ = self.free_inode(ino);
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = self.insert_dir_entry(&parent, &name, ino, file_type, options.time) {
+            let _ = self.free_inode_data(&inode);
+            let _ = self.free_inode(ino);
+            return Err(error);
+        }
+        self.flush()?;
+        Ok(self.inode(ino)?)
+    }
+
+    fn build_new_symlink(
+        &mut self,
+        ino: u32,
+        options: &CreateOptions,
+        target: &[u8],
+    ) -> Result<Inode, WriteError> {
+        let extents = self.extents_enabled();
+        let block_size = self.block_size as usize;
+        let mode = 0o120000 | (options.mode & 0o7777);
+        if target.len() <= FAST_SYMLINK_MAX as usize {
+            let mut block = [0u8; 60];
+            block
+                .get_mut(..target.len())
+                .ok_or(Error::Corrupted)?
+                .copy_from_slice(target);
+            let inode = Inode {
+                ino,
+                mode,
+                uid: options.uid,
+                gid: options.gid,
+                size: u64::try_from(target.len()).map_err(|_| WriteError::FileTooLarge)?,
+                atime: options.time,
+                ctime: options.time,
+                mtime: options.time,
+                dtime: 0,
+                links_count: 1,
+                blocks: 0,
+                flags: 0,
+                generation: 0,
+                file_acl: 0,
+                block,
+                extra_isize: self.new_extra_isize(),
+                projid: 0,
+            };
+            self.write_new_inode(ino, &inode)?;
+            return Ok(inode);
+        }
+        let needed = u32::try_from(target.len().div_ceil(block_size))
+            .map_err(|_| WriteError::FileTooLarge)?;
+        let runs = self.allocate_data_runs(0, needed, false)?;
+        if let Err(error) = self.write_runs_data(&runs, target) {
+            self.free_runs_quiet(&runs);
+            return Err(error);
+        }
+        let built = match self.build_map(&runs, extents) {
+            Ok(built) => built,
+            Err(error) => {
+                self.free_runs_quiet(&runs);
+                return Err(error);
+            }
+        };
+        let blocks = match self.inode_blocks_for(&runs, built.metadata_blocks) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                self.discard_map(&built);
+                self.free_runs_quiet(&runs);
+                return Err(error);
+            }
+        };
+        let inode = Inode {
+            ino,
+            mode,
+            uid: options.uid,
+            gid: options.gid,
+            size: u64::try_from(target.len()).map_err(|_| WriteError::FileTooLarge)?,
+            atime: options.time,
+            ctime: options.time,
+            mtime: options.time,
+            dtime: 0,
+            links_count: 1,
+            blocks,
+            flags: if extents { EXTENTS_FL } else { 0 },
+            generation: 0,
+            file_acl: 0,
+            block: built.block,
+            extra_isize: self.new_extra_isize(),
+            projid: 0,
+        };
+        if let Err(error) = self.write_new_inode(ino, &inode) {
+            self.discard_map(&built);
+            self.free_runs_quiet(&runs);
+            return Err(error.into());
+        }
+        Ok(inode)
+    }
+
+    /// Create a hard link to an existing non-directory inode.
+    pub fn hardlink(
+        &mut self,
+        existing: &str,
+        new_path: &str,
+        time: u32,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        let source = self.resolve_path(existing, false)?;
+        if source.is_dir() {
+            return Err(WriteError::IsADirectory);
+        }
+        if source.links_count >= EXT4_LINK_MAX {
+            return Err(WriteError::TooManyLinks);
+        }
+        let (parent, name) = self.prepare_create(new_path)?;
+        let file_type = self.dir_type_of(&source)?;
+        let updated = self.adjust_inode_links(source.ino, 1, time)?;
+        if let Err(error) = self.insert_dir_entry(&parent, &name, source.ino, file_type, time) {
+            let _ = self.adjust_inode_links(source.ino, -1, time);
+            return Err(error);
+        }
+        self.flush()?;
+        Ok(updated)
+    }
+
+    /// Remove a non-directory name. When the link count reaches zero the
+    /// inode and all of its blocks are freed.
+    pub fn unlink(&mut self, path: &str, time: u32) -> Result<(), WriteError> {
+        self.ensure_write_supported()?;
+        let (parent, name) = self.write_parent(path)?;
+        let target = self.lookup_in_parent(&parent, &name)?;
+        if target.is_dir() {
+            return Err(WriteError::IsADirectory);
+        }
+        let layout = if target.links_count <= 1 {
+            Some(self.read_file_layout(&target)?)
+        } else {
+            None
+        };
+        let (removed, _file_type) = self.remove_dir_entry(&parent, &name, time)?;
+        if removed != target.ino {
+            return Err(Error::Corrupted.into());
+        }
+        match layout {
+            Some(layout) => {
+                self.free_file_layout(&layout)?;
+                self.free_inode(target.ino)?;
+            }
+            None => {
+                self.adjust_inode_links(target.ino, -1, time)?;
+            }
+        }
+        self.flush()?;
+        Ok(())
+    }
+
+    /// Remove an empty directory, updating the parent link count and the
+    /// group's used-directory count.
+    pub fn rmdir(&mut self, path: &str, time: u32) -> Result<(), WriteError> {
+        self.ensure_write_supported()?;
+        let (parent, name) = self.write_parent(path)?;
+        let target = self.lookup_in_parent(&parent, &name)?;
+        if !target.is_dir() {
+            return Err(Error::NotADirectory.into());
+        }
+        if target.flags & INDEX_FL != 0 {
+            return Err(Error::UnsupportedFeature.into());
+        }
+        if !self.dir_is_empty(&target)? {
+            return Err(WriteError::NotEmpty);
+        }
+        let layout = self.read_file_layout(&target)?;
+        let (removed, _file_type) = self.remove_dir_entry(&parent, &name, time)?;
+        if removed != target.ino {
+            return Err(Error::Corrupted.into());
+        }
+        self.free_file_layout(&layout)?;
+        self.free_inode(target.ino)?;
+        self.adjust_inode_links(parent.ino, -1, time)?;
+        self.adjust_used_dirs(target.ino, false)?;
+        self.flush()?;
+        Ok(())
+    }
+
+    /// Whether a directory contains only `.` and `..`.
+    pub(crate) fn dir_is_empty(&mut self, directory: &Inode) -> Result<bool, Error> {
+        let data = self.read_dir_data(directory)?;
+        let block_size = self.block_size as usize;
+        let mut empty = true;
+        dir::for_each_entry(&data, block_size, |entry| {
+            if entry.name != b"." && entry.name != b".." {
+                empty = false;
+            }
+            Ok(())
+        })?;
+        Ok(empty)
+    }
+}

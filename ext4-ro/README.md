@@ -1,0 +1,319 @@
+# ext4-ro
+
+Lector ext4 para el kernel de X Linux con **soporte de escritura acotado
+(fase 2)**. Vive en `/libs` y es miembro del workspace raíz
+(`members = [..., "libs/ext4-ro"]`) para compilar y testear junto al kernel; no
+depende del kernel, de `kernel-core` ni de hardware, y no usa crates externos.
+
+- `no_std` con `alloc` fuera de tests.
+- Sin `unsafe`: `#![forbid(unsafe_code)]`.
+- Errores tipados; sin `unwrap`/`expect`/`todo!` fuera de tests.
+- El camino de lectura funciona con `BlockDevice`; el de escritura exige
+  `WritableBlockDevice`.
+- Tests de host con `std`, incluida la creación de imágenes reales con
+  `mkfs.ext4` y la verificacion con `e2fsck -fn`.
+- Sin journal: no se replica ni se escriben transacciones. No hay garantia de
+  consistencia ante caidas (ver `docs/phase2.md`).
+
+## Uso
+
+Lectura:
+
+```rust
+use ext4_ro::Ext4;
+
+let mut fs = Ext4::mount(device)?;
+let inode = fs.stat("/etc/os-release")?;
+let data = fs.read_file("/etc/os-release")?;
+let entries = fs.readdir("/")?;
+```
+
+Escritura: el dispositivo debe implementar `WritableBlockDevice`
+(`write_blocks` y, opcionalmente, `barrier`). Todas las operaciones de mutacion
+devuelven `WriteError`.
+
+```rust
+use ext4_ro::{CreateOptions, Ext4};
+
+let mut fs = Ext4::mount(device)?; // device: WritableBlockDevice
+let options = CreateOptions {
+    mode: 0o644,
+    uid: 0,
+    gid: 0,
+    time: 1_700_000_000,
+};
+
+let inode = fs.create_file_with_data("/etc/app.conf", &options, b"x=1\n")?;
+fs.mkdir("/var/lib/app", &options)?;
+fs.symlink("/etc/app.conf", "app.conf", &options)?;
+fs.hardlink("/var/lib/app/current", "/var/lib/app/backup", options.time)?;
+fs.rename("/var/lib/app/tmp", "/var/lib/app/current", options.time)?;
+fs.truncate("/var/log/app.log", 0, options.time)?;
+fs.unlink("/var/lib/app/backup", options.time)?;
+fs.rmdir("/var/lib/app/old", options.time)?;
+fs.flush()?;
+```
+
+Atajos de creacion:
+
+```rust
+let empty = fs.create_file("/nuevo.txt", &options)?;
+fs.write_file_data(empty.ino, b"hola\n", options.time)?;
+```
+
+## API publica
+
+| Elemento | Descripcion |
+|---|---|
+| `BlockDevice` | `block_size()` y `read_blocks(first, buf)` |
+| `WritableBlockDevice` | Anade `write_blocks(first, buf)` y `barrier()` (no-op por defecto) |
+| `Ext4::mount(device)` | Valida superbloque y tabla de descriptores |
+| `Ext4::superblock()` | Geometria, label, UUID, features y contadores libres |
+| `Ext4::inode(ino)` | Inodo validado por numero |
+| `Ext4::lookup(dir_ino, name)` | Busqueda de un componente |
+| `Ext4::stat(path)` / `lstat(path)` | Metadatos siguiendo o no el ultimo symlink |
+| `Ext4::readdir(path)` | Entradas con nombre y `FileType` |
+| `Ext4::readlink(path)` | Destino de un symlink |
+| `Ext4::read_file(path)` / `read_file_into(path, buf)` | Archivo completo |
+| `Ext4::read_at(inode, offset, buf)` | Lectura por bloques |
+| `CreateOptions` | `mode`, `uid`, `gid` y `time` para inodos nuevos |
+| `Ext4::create_file(path, options)` | Crea un fichero regular vacio |
+| `Ext4::create_file_with_data(path, options, data)` | Crea y escribe datos iniciales (multi-extent) |
+| `Ext4::write_file_data(ino, data, time)` | Escribe en un fichero nuevo aun vacio |
+| `Ext4::mkdir(path, options)` | Crea un directorio con `.` y `..`, actualiza enlaces del padre y `used_dirs` |
+| `Ext4::symlink(path, target, options)` | Symlink rapido (<=60 bytes) o lento con bloques |
+| `Ext4::hardlink(existing, new_path, time)` | Enlace duro a un inodo no-directorio |
+| `Ext4::unlink(path, time)` | Borra una entrada; libera inodo y bloques al llegar a 0 enlaces |
+| `Ext4::rmdir(path, time)` | Borra un directorio vacio y actualiza el padre |
+| `Ext4::rename(old, new, time)` | Renombra en el mismo directorio o entre directorios; reemplaza destino |
+| `Ext4::truncate(path, size, time)` | Cambia el tamano siguiendo el symlink final |
+| `Ext4::set_len(ino, size, time)` | Cambia el tamano por numero de inodo |
+| `Ext4::allocate_block()` / `allocate_blocks(count)` | Reserva bloques contiguos en un grupo |
+| `Ext4::free_block(block)` / `free_blocks(first, count)` | Libera un run reservado |
+| `Ext4::allocate_inode()` / `free_inode(ino)` | Reserva/libera el bit de inodo |
+| `Ext4::flush()` | Ejecuta `barrier()` en el dispositivo |
+| `Error` | Errores tipados del camino de lectura (`NotFound`, `Corrupted`, ...) |
+| `WriteError` | `Filesystem(Error)`, `NoSpace`, `AlreadyExists`, `FileTooLarge`, `NotEmpty`, `IsADirectory`, `TooManyLinks`, `InvalidRename` |
+
+Las APIs de solo lectura siguen devolviendo `ext4_ro::Error`; las de escritura
+devuelven `ext4_ro::WriteError`, que envuelve `Error` para los fallos de
+metadata/I/O y anade los casos de namespace. Asi el adaptador read-only del
+kernel no necesita cambios de compilacion.
+
+`rename` reemplaza un destino existente: si es un fichero se descuenta su
+`i_links_count` y se libera al llegar a cero; si es un directorio debe estar
+vacio y se libera junto con su bloque. Renombrar un nombre sobre otro enlace
+duro del mismo inodo es un no-op correcto.
+
+## Modulos
+
+| Archivo | Responsabilidad |
+|---|---|
+| `src/lib.rs` | API publica, errores, montaje y lectura/escritura de bloques |
+| `src/device.rs` | Traits `BlockDevice`/`WritableBlockDevice`, rangos y `BlockSource` |
+| `src/superblock.rs` | Superbloque, features, estado, geometria y codificacion |
+| `src/group.rs` | Descriptores de grupo de 32/64 bytes, CRC16 y codificacion |
+| `src/inode.rs` | Inodo, tipos, mapa legacy y codificacion de campos |
+| `src/extent.rs` | Arbol de extents: lectura, runs y serializacion de hojas/raiz |
+| `src/dir.rs` | `ext4_dir_entry_2`: lookup, readdir, insercion, borrado y parcheo |
+| `src/path.rs` | Resolucion de rutas, symlinks y lectura de archivos |
+| `src/checksum.rs` | CRC32c, CRC16 y checksums de superbloque/GDT/inodo/bitmap/dir |
+| `src/bitmap.rs` | Reserva/liberacion de bloques e inodos con contabilidad |
+| `src/metadata.rs` | Write-back de superbloque, GDT, bitmaps, inodos y `used_dirs` |
+| `src/layout.rs` | Runs multi-extent, arbol de un nivel, commits y liberacion |
+| `src/write.rs` | `CreateOptions`, creacion de ficheros y crecimiento de directorios |
+| `src/mutate.rs` | `mkdir`, `symlink`, `hardlink`, `unlink`, `rmdir` |
+| `src/rename.rs` | `rename` con reemplazo, ciclos y enlaces de directorios |
+| `src/truncate.rs` | `truncate`/`set_len` con liberacion y zero-fill |
+| `src/tests/` | Tests sinteticos (superbloque, grupo, inodo, extents, dir, bitmap, checksum) |
+| `tests/` | Tests de host contra imagenes `mkfs.ext4` |
+
+## Cobertura ext4
+
+Lectura:
+
+- Superbloque en offset 1024, magic `0xEF53`, block size `1024 << log`, inode
+  size potencia de dos entre 128 y block size, contadores de 64 bits.
+- Descriptores de grupo de 32 y 64 bytes; `64bit`, `flex_bg`, `filetype`,
+  `extents`, `metadata_csum`, `metadata_csum_seed`, `uninit_bg` (CRC16),
+  `orphan_file`, journal presente pero sin replay, label y UUID.
+- Inodos con tamano de 64 bits, uid/gid altos, `i_blocks`, flags y `i_block`.
+- Extents con profundidad 0..5, huecos sparse y extents unwritten.
+- Mapa legacy: 12 directos, simple, doble y triple indirecto.
+- Directorios lineales (htree se recorre como bloques), `.` y `..`, `rec_len` y
+  `name_len` validados.
+- Rutas absolutas/relativas a root (inodo 2), `.`, `..`, symlinks rapidos y
+  lentos, maximo 40 enlaces.
+
+Escritura fase 2:
+
+- Creacion de ficheros regulares con datos en multiples extents o en multiples
+  runs legacy (12 directos + un indirecto simple). Los runs fisicamente
+  contiguos se fusionan; los no contiguos generan varios extents.
+- Arbol de extents: raiz en `i_block` hasta 4 extents; con mas, hojas de
+  profundidad 0 y una raiz de profundidad 1 con hasta 4 hojas (340 extents por
+  hoja en 4 KiB, 84 en 1 KiB). Profundidades mayores se rechazan.
+- `mkdir`: inodo con `links_count = 2`, bloque con `.`/`..`, checksum, enlace
+  del padre +1 y `bg_used_dirs_count` +1.
+- `symlink`: destino rapido dentro de `i_block` (<=60 bytes) o lento en bloques
+  (hasta 4096 bytes).
+- `hardlink`: incrementa `i_links_count` (maximo 65000), rechaza directorios y
+  revierte si la entrada no cabe.
+- `unlink`/`rmdir`: borrado de la entrada fusionando `rec_len` con la anterior
+  (o dejando un hueco reutilizable), comprobacion de directorio vacio, descuento
+  de enlaces, liberacion de bloques/hojas/inodo y `used_dirs` en `rmdir`.
+- `rename`: mismo directorio o entre directorios; reemplazo in-place del
+  destino; actualiza `..` del directorio movido y los enlaces de ambos padres;
+  rechaza mover un directorio dentro de su propio subarbol, root, y mezclas
+  fichero/directorio (`NotEmpty`, `IsADirectory`, `NotADirectory`,
+  `InvalidRename`).
+- `truncate`/`set_len`: reduccion liberando runs y colas de extents; crecimiento
+  reservando runs nuevos, poniendo a cero los bloques nuevos y la cola del
+  ultimo bloque parcial; reconstruye el arbol (hojas nuevas antes de escribir el
+  inodo y liberacion de las antiguas despues).
+- Crecimiento de directorios lineales: si ningun bloque tiene hueco se reserva
+  un bloque, se inicializa con una entrada libre + cola de checksum y se anade
+  al mapa del directorio.
+- Contabilidad: `bg_free_blocks_count`, `bg_free_inodes_count`,
+  `bg_used_dirs_count`, `bg_itable_unused`, `s_free_blocks_count` (lo/hi) y
+  `s_free_inodes_count` con aritmetica comprobada.
+- Checksums: superbloque CRC32c, descriptores CRC32c o CRC16 (`uninit_bg`),
+  bitmaps CRC32c, inodos CRC32c y bloques de directorio CRC32c. En imagenes sin
+  `metadata_csum` no se escriben checksums.
+- `barrier()` se invoca explicitamente con `flush()` (y al final de las
+  operaciones de escritura).
+- Los inodos liberados usan `i_dtime = u32::MAX` para que `e2fsck` no los
+  confunda con punteros bajos de la lista de huerfanos.
+
+Rechazado con error tipado:
+
+- `inline_data`, `encrypt`, `casefold`, `bigalloc`, `meta_bg`, `dirdata`,
+  `compression`, `journal_dev`.
+- Imagenes sucias o con `RECOVER` pendiente (no hay replay de journal).
+- Inodos eliminados, tipos desconocidos, inodos inline o cifrados.
+- Cualquier mutacion de directorios indexados (htree): no se mantiene el indice
+  y se devuelve `WriteError::Filesystem(Error::UnsupportedFeature)`.
+- Extents unwritten, arboles de extents con profundidad > 1 y ficheros legacy
+  con doble/triple indirecto en las operaciones que deben reescribir su mapa
+  (`UnsupportedFeature`).
+- Mas de 4 hojas de extent (mas de ~1360 runs en 4 KiB) o mas de
+  `12 + block_size/4` bloques legacy (`FileTooLarge`).
+- Falta de espacio (`NoSpace`) y nombres ya existentes (`AlreadyExists`), con
+  rollback de las reservas y de la entrada de directorio.
+
+## Integracion en el kernel (F3)
+
+- `kernel-fs/src/block.rs` define `BlockDevice` (`Send + Sync`, 512 bytes por
+  bloque) y `kernel-fs/src/ext4_fs.rs` lo adapta a este crate como dispositivo
+  de solo lectura.
+- `kernel/src/virtio_blk.rs` implementa `VirtioBlockDevice`, que trocea las
+  lecturas en peticiones de <= 8 sectores (4 KiB) y valida rango/overflow.
+- `kernel/src/vfs.rs::mount_ext4` monta la raiz (`ino` 2) en `/mnt` con
+  `MountFlags::RDONLY`; `kernel/src/init.rs` lo intenta tras inicializar
+  virtio-blk.
+- El kernel actual no implementa `WritableBlockDevice`; la escritura fase 2 esta
+  disponible en la libreria y en los tests de host, pero no esta cableada al
+  VFS. Falta un adaptador escribible, registrar las operaciones en el VFS
+  (`VfsNode` por inodo) y una politica de sincronizacion/flush.
+- El smoke `kernel-tests/qemu/ext4-smoke.py` usa una imagen real creada con
+  `mkfs.ext4 -d` y verifica `ls /mnt` y `cat /mnt/hello.txt`.
+
+## Limitaciones de la fase 2
+
+- Sin journal: no se anaden transacciones ni se hace replay. La consistencia
+  ante caidas no esta garantizada. El orden de escritura intenta no perder
+  datos ante errores de I/O (por ejemplo, el destino de `rename` se publica
+  antes de borrar el origen), pero no hay atomicidad ante caidas.
+- MMP (`INCOMPAT_MMP`) se rechaza en escritura: no se implementa el protocolo
+  de multi-mount protection.
+- Sin soporte de htree: los directorios indexados se rechazan en cualquier
+  mutacion. Tampoco se convierten directorios lineales a htree.
+- Sin cuotas, project quotas, xattrs, ACLs, verity, ficheros especiales ni
+  creacion de dispositivos. La contabilidad de quotas no se actualiza.
+- Sin escritura en huecos sparse ni conversion de extents unwritten: el nuevo
+  contenido se asigna en bloques nuevos. `truncate` conserva los huecos
+  existentes y los trata como ceros.
+- Sin crecer ficheros legacy mas alla de 12 directos + un indirecto simple.
+- Sin liberar bloques de directorios que se quedan vacios (los directorios no
+  encogen); solo se reutilizan sus huecos.
+- Sin cache de inodos/extents ni page cache; cada operacion vuelve al
+  `BlockDevice`. El rendimiento no esta optimizado.
+- Sin hilos: `Ext4` necesita `&mut self`; el kernel lo protege con un
+  `SpinLock`.
+- Los tiempos (`atime`/`ctime`/`mtime`) los aporta el llamante; la libreria no
+  tiene reloj.
+- `metadata_csum` se calcula al escribir, pero el lector no verifica checksums
+  al montar ni repara checksums incorrectos.
+- `allocate_inode`/`free_block`/`free_blocks` son primitivas de bajo nivel: el
+  llamante debe pasar solo inodos/bloques reservados o liberados por estas APIs.
+- Un unico filesystem y un unico dispositivo; sin overlay ni subvolumenes.
+
+## Tests
+
+```sh
+cargo fmt -p ext4-ro -- --check
+cargo test -p ext4-ro --offline
+cargo clippy -p ext4-ro --all-targets --offline -- -D warnings
+cargo check -p kernel-fs --all-targets --offline
+```
+
+Al ser miembro del workspace raiz, `cargo test --workspace --offline` tambien
+ejecuta sus tests.
+
+Los tests unitarios usan bytes sinteticos y no necesitan herramientas
+externas; incluyen round-trips de checksums, codificacion de superbloque/GDT/
+inodos, busqueda de runs y asignacion en un filesystem sintetico de dos grupos.
+
+Los tests de integracion crean imagenes temporales con `mkfs.ext4` y, si
+`e2fsck` esta disponible, comprueban que quedan limpias con `e2fsck -fn`:
+
+- Imagen normal de 16 MiB (4 KiB, inode 256, features por defecto de
+  e2fsprogs 1.47, `metadata_csum`).
+- Imagen legacy de 16 MiB (1 KiB, `^64bit,^extent`) para indirectos,
+  descriptores de 32 bytes y mutaciones sobre mapas directos/indirectos.
+- Imagenes pequenas adicionales: `uninit_bg` sin `metadata_csum`, sin
+  `metadata_csum`/`uninit_bg`, y una imagen de 8 MiB sin journal para probar
+  `WriteError::NoSpace` y el rollback.
+- Imagen de 8 MiB con bloques de 1 KiB para crecimiento de directorios,
+  compactacion de entradas y `e2fsck -fn`.
+- Imagen fragmentada a proposito (huecos de un bloque) para forzar varios
+  extents, hojas de arbol de profundidad 1, `i_blocks` con metadata y
+  `truncate` que reconstruye el arbol.
+- Imagen llena bloque a bloque para verificar rollback de `mkdir`, `create`,
+  `symlink` y `truncate` sin dejar entradas ni contadores inconsistentes.
+- `mkdir`/`rmdir` con `.`/`..`, enlaces de padre y `used_dirs`; symlinks
+  rapidos/lentos; hardlinks; `unlink` con liberacion final; `rename` dentro y
+  entre directorios, reemplazo, ciclos y mezclas de tipo; `truncate` a cero, a
+  bloque parcial y crecimiento con ceros.
+- Reapertura en modo solo-lectura tras cada grupo de operaciones y verificacion
+  del contenido y de los contadores libres.
+- Imagen densa convertida a htree con `e2fsck -D` para verificar que las
+  mutaciones se rechazan sin corromper nada.
+
+Si `mkfs.ext4` no esta disponible, los tests de imagen se saltan con un mensaje
+y los unitarios siguen ejecutandose. Si `e2fsck` no esta disponible, la
+verificacion de limpieza se omite.
+
+## Seguridad
+
+- Todo acceso a disco pasa por slices seguros; no hay `unsafe`.
+- Los numeros de bloque, inodo, extent, `rec_len` y `name_len` se validan
+  antes de usarse; los desbordamientos devuelven `Error::Corrupted`,
+  `Error::OutOfBounds` o, en escritura, `WriteError::NoSpace`.
+- Los contadores se actualizan con `checked_add`/`checked_sub` y los
+  descriptores de 32 bytes rechazan valores que no caben.
+- Las asignaciones grandes usan `try_reserve` y devuelven `Error::NoMemory`.
+- No se confia en el contenido de la imagen: features desconocidas, estado
+  sucio y journal pendiente se rechazan en el montaje.
+- Las operaciones que reescriben un mapa construyen primero el arbol/indirecto
+  nuevo, escriben el inodo y solo despues liberan la metadata antigua; los
+  fallos intermedios liberan las reservas nuevas.
+- Primitivas de bajo nivel (`allocate_inode`, `free_block`, `free_blocks`)
+  confian en el llamante; no protegen bloques de metadata que esten marcados
+  como asignados.
+- Pendiente: fuzzing de parseo/escritura, verificacion de checksums al montar,
+  journal/replay y pruebas de caida.
+
+## Licencia
+
+GPL-3.0-or-later. Cada archivo lleva la cabecera SPDX correspondiente.
