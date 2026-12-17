@@ -111,16 +111,26 @@ aviso de `low dtime` de `e2fsck`.
 - Reapertura solo-lectura y `e2fsck -fn` tras cada escenario, ademas de
   comprobaciones de contadores libres.
 
-## Lo que falta para el VFS del kernel
+La suite completa de `ext4-ro` suma 31 tests (unitarios de `src/tests/` e
+integracion de `tests/`).
 
-1. Un `WritableBlockDevice` sobre virtio-blk (flush/barrier real, cola de
-   escritura y errores propagados).
-2. Un nodo VFS que guarde `(ino, generacion)` y traduzca `open/read/write/
-   create/unlink/rename/mkdir/rmdir/truncate` a esta API con credenciales y
-   tiempos del kernel.
-3. Cola de escritura diferida o `flush` explicito en `sync`; sin journal no hay
-   recovery, asi que el VFS debe montar solo imagenes limpias y documentar la
-   politica de apagado.
-4. Verificacion de checksums al montar (hoy se calculan al escribir pero no se
+## Integracion actual en kernel-fs y pendientes
+
+`kernel-fs/src/ext4_fs.rs` ya conecta esta API con el VFS: `Ext4Device`
+implementa `WritableBlockDevice` sobre virtio-blk (con flush/barrier), el
+adaptador monta la raiz, traduce `lookup`/`readdir`/`read`/`write`/`create`/
+`mkdir`/`unlink`/`rmdir`/`symlink`/`hard_link`/`rename`/`truncate` y mantiene
+caches por montaje (bloques, inodos con `Weak<InodeSlot>` y directorios
+`dir_cache.rs`); los metadatos mutados en memoria aun no se persisten en disco.
+`readdir_inode(ino)` permite listar un directorio ya resuelto sin repetir el
+path walk y lo usa el adaptador para poblar la cache de directorios.
+
+Pendientes de la libreria y de su integracion:
+
+1. Verificacion de checksums al montar (hoy se calculan al escribir pero no se
    validan al leer) y, mas adelante, journal/replay o `fsck` offline.
-5. Soporte htree si se quieren directorios muy grandes sin rechazar mutaciones.
+2. Soporte htree si se quieren directorios muy grandes sin rechazar mutaciones.
+3. Persistencia en disco de `mode`/`owner`/tiempos (hoy `kernel-fs` los guarda
+   como overrides en memoria por montaje) y coherencia con este parser.
+4. Primitiva de escritura por bloques que evite la reescritura completa de cada
+   write offset.

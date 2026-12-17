@@ -47,10 +47,21 @@ impl<D: BlockDevice> Ext4<D> {
     /// List a directory. Entries `.` and `..` are returned when present.
     pub fn readdir(&mut self, path: &str) -> Result<Vec<dir::DirEntry>, Error> {
         let inode = self.resolve_path(path, true)?;
+        self.readdir_inode_checked(&inode)
+    }
+
+    /// List a directory by inode number, avoiding a path walk for callers that
+    /// already resolved the directory.
+    pub fn readdir_inode(&mut self, ino: u32) -> Result<Vec<dir::DirEntry>, Error> {
+        let inode = self.inode(ino)?;
+        self.readdir_inode_checked(&inode)
+    }
+
+    fn readdir_inode_checked(&mut self, inode: &Inode) -> Result<Vec<dir::DirEntry>, Error> {
         if !inode.is_dir() {
             return Err(Error::NotADirectory);
         }
-        let data = self.read_dir_data(&inode)?;
+        let data = self.read_dir_data(inode)?;
         let mut entries = Vec::new();
         dir::for_each_entry(&data, self.block_size as usize, |entry| {
             entries.push(entry);

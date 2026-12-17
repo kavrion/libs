@@ -26,6 +26,7 @@ let mut fs = Ext4::mount(device)?;
 let inode = fs.stat("/etc/os-release")?;
 let data = fs.read_file("/etc/os-release")?;
 let entries = fs.readdir("/")?;
+let root_entries = fs.readdir_inode(2)?;
 ```
 
 Escritura: el dispositivo debe implementar `WritableBlockDevice`
@@ -73,6 +74,7 @@ fs.write_file_data(empty.ino, b"hola\n", options.time)?;
 | `Ext4::lookup(dir_ino, name)` | Busqueda de un componente |
 | `Ext4::stat(path)` / `lstat(path)` | Metadatos siguiendo o no el ultimo symlink |
 | `Ext4::readdir(path)` | Entradas con nombre y `FileType` |
+| `Ext4::readdir_inode(ino)` | Lista un directorio por numero de inodo sin recorrer la ruta; `readdir(path)` delega en el |
 | `Ext4::readlink(path)` | Destino de un symlink |
 | `Ext4::read_file(path)` / `read_file_into(path, buf)` | Archivo completo |
 | `Ext4::read_at(inode, offset, buf)` | Lectura por bloques |
@@ -204,19 +206,24 @@ Rechazado con error tipado:
 ## Integracion en el kernel (F3)
 
 - `kernel-fs/src/block.rs` define `BlockDevice` (`Send + Sync`, 512 bytes por
-  bloque) y `kernel-fs/src/ext4_fs.rs` lo adapta a este crate como dispositivo
-  de solo lectura.
+  bloque) y `kernel-fs/src/ext4_fs.rs` lo adapta a este crate mediante
+  `Ext4Device` (lectura y `WritableBlockDevice` cuando el bloque lo soporta).
 - `kernel/src/virtio_blk.rs` implementa `VirtioBlockDevice`, que trocea las
-  lecturas en peticiones de <= 8 sectores (4 KiB) y valida rango/overflow.
-- `kernel/src/vfs.rs::mount_ext4` monta la raiz (`ino` 2) en `/mnt` con
-  `MountFlags::RDONLY`; `kernel/src/init.rs` lo intenta tras inicializar
-  virtio-blk.
-- El kernel actual no implementa `WritableBlockDevice`; la escritura fase 2 esta
-  disponible en la libreria y en los tests de host, pero no esta cableada al
-  VFS. Falta un adaptador escribible, registrar las operaciones en el VFS
-  (`VfsNode` por inodo) y una politica de sincronizacion/flush.
-- El smoke `kernel-tests/qemu/ext4-smoke.py` usa una imagen real creada con
-  `mkfs.ext4 -d` y verifica `ls /mnt` y `cat /mnt/hello.txt`.
+  peticiones en bloques de 4 KiB con búfer bulk opcional de hasta 32 KiB y
+  valida rango/overflow.
+- `kernel-fs/src/ext4_fs/inode.rs` mantiene el `MountContext` por montaje y
+  `lookup` consulta/llena `dir_cache.rs` usando `readdir_inode(ino)`;
+  `ext4_fs/inode_cache.rs` comparte `InodeSlot` con referencias `Weak` y
+  `ext4_fs/meta.rs` guarda overrides de metadata en memoria.
+- El VFS monta ext4 por fuente (`/dev/vda1` o `vda1`); el montaje de arranque
+  es `RDONLY` y el RW se pide explicitamente. La escritura fase 2 ya esta
+  cableada al VFS para datos, namespace y `truncate`; los cambios de
+  `mode`/`owner`/tiempos quedan como overrides en memoria porque la libreria
+  no tiene primitiva de escritura de metadata de inodo.
+- Los smokes `kernel-tests/qemu/ext4-smoke.py` y `ext4-rw-smoke.py` usan
+  imagenes reales creadas con `mkfs.ext4`; el primero verifica `ls /mnt` y
+  `cat /mnt/hello.txt` y el segundo ejercita create/write/mkdir/rename/append/
+  truncate/hard link/symlink/unlink/rmdir con verificacion `e2fsck -fn`.
 
 ## Limitaciones de la fase 2
 
@@ -258,7 +265,9 @@ cargo check -p kernel-fs --all-targets --offline
 ```
 
 Al ser miembro del workspace raiz, `cargo test --workspace --offline` tambien
-ejecuta sus tests.
+ejecuta sus tests. La suite suma 31 tests en total (unitarios de `src/` e
+integracion de `tests/`); `readdir_inode` se usa desde el adaptador de
+`kernel-fs` para cachear listados de directorio.
 
 Los tests unitarios usan bytes sinteticos y no necesitan herramientas
 externas; incluyen round-trips de checksums, codificacion de superbloque/GDT/
