@@ -60,12 +60,12 @@ impl<D: WritableBlockDevice> Ext4<D> {
         new_name: &[u8],
         time: u32,
     ) -> Result<Inode, WriteError> {
-        let source = self.lookup_in_parent(old_parent, old_name)?;
+        let mut source = self.lookup_in_parent(old_parent, old_name)?;
         if source.ino == EXT4_ROOT_INO {
             return Err(WriteError::InvalidRename);
         }
         if source.is_dir() && source.flags & crate::INDEX_FL != 0 {
-            return Err(Error::UnsupportedFeature.into());
+            self.make_linear_directory(&mut source)?;
         }
         let target = match self.lookup_in_parent(new_parent, new_name) {
             Ok(inode) => Some(inode),
@@ -83,13 +83,8 @@ impl<D: WritableBlockDevice> Ext4<D> {
                     WriteError::IsADirectory
                 });
             }
-            if source.is_dir() {
-                if target.flags & crate::INDEX_FL != 0 {
-                    return Err(Error::UnsupportedFeature.into());
-                }
-                if !self.dir_is_empty(target)? {
-                    return Err(WriteError::NotEmpty);
-                }
+            if source.is_dir() && !self.dir_is_empty(target)? {
+                return Err(WriteError::NotEmpty);
             }
         }
         if source.is_dir() && self.is_same_or_descendant(source.ino, new_parent.ino)? {

@@ -12,8 +12,10 @@ depende del kernel, de `kernel-core` ni de hardware, y no usa crates externos.
   `WritableBlockDevice`.
 - Tests de host con `std`, incluida la creación de imágenes reales con
   `mkfs.ext4` y la verificacion con `e2fsck -fn`.
-- Sin journal: no se replica ni se escriben transacciones. No hay garantia de
-  consistencia ante caidas (ver `docs/phase2.md`).
+- Sin journal: no se replica ni se escriben transacciones. Las imagenes con
+  `INCOMPAT_RECOVER` o estado sucio/error se rechazan al montar; las
+  mutaciones ordenan datos antes que metadatos y terminan con `barrier()`
+  (ver `docs/phase2.md`).
 
 ## Uso
 
@@ -104,6 +106,12 @@ fs.write_file_data(empty.ino, b"hola\n", options.time)?;
 | `Ext4::allocate_block()` / `allocate_blocks(count)` | Reserva bloques contiguos en un grupo |
 | `Ext4::free_block(block)` / `free_blocks(first, count)` | Libera un run reservado |
 | `Ext4::allocate_inode()` / `free_inode(ino)` | Reserva/libera el bit de inodo |
+| `Ext4::set_inode_mode(ino, mode, time)` | Persiste `mode`/`ctime` en la tabla de inodos |
+| `Ext4::set_inode_owner(ino, uid, gid, time)` | Persiste `uid`/`gid`/`ctime` |
+| `Ext4::set_inode_times(ino, atime, mtime, time)` | Persiste tiempos con `None` = `UTIME_OMIT` |
+| `Ext4::get_xattr` / `set_xattr` / `list_xattrs` / `remove_xattr` | Xattrs persistentes en ibody o bloque externo (`user.`/`trusted.`/`security.`/ACL) |
+| `Ext4::mknod_at` / `mknod` | Crea FIFO/char/block/socket/regular vacio; `i_block[0]` guarda el `dev_t` |
+| `Inode::device_number` / `encode_device` / `decode_device` | Numero de dispositivo ext4 en `i_block[0]` |
 | `Ext4::flush()` | Ejecuta `barrier()` en el dispositivo |
 | `Error` | Errores tipados del camino de lectura (`NotFound`, `Corrupted`, ...) |
 | `WriteError` | `Filesystem(Error)`, `NoSpace`, `AlreadyExists`, `FileTooLarge`, `NotEmpty`, `IsADirectory`, `TooManyLinks`, `InvalidRename` |
@@ -148,6 +156,9 @@ segundo).
 | `src/write_at.rs` | `write_file_at` in-place por inodo/rango y bloques parciales |
 | `src/mutate.rs` | `mkdir`, `symlink`, `hardlink`, `unlink`, `rmdir` |
 | `src/rename.rs` | `rename` con reemplazo, ciclos y enlaces de directorios |
+| `src/xattr.rs` | Xattrs ibody/bloque externo, checksums, `e_hash` y flags |
+| `src/special.rs` | Creacion de nodos especiales y regulares vacios |
+| `src/htree.rs` | Conversion segura de directorios `INDEX_FL` de profundidad 0 |
 | `src/truncate.rs` | `truncate`/`set_len` con liberacion y zero-fill |
 | `src/tests/` | Tests sinteticos (superbloque, grupo, inodo, extents, dir, bitmap, checksum) |
 | `tests/` | Tests de host contra imagenes `mkfs.ext4` |

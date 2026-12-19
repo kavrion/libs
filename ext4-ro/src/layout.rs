@@ -243,7 +243,17 @@ impl<D: WritableBlockDevice> Ext4<D> {
 
     /// Read a file's mapping through its inode.
     pub(crate) fn read_file_layout(&mut self, inode: &Inode) -> Result<FileLayout, WriteError> {
-        if inode.is_fast_symlink() {
+        if inode.is_fast_symlink()
+            || matches!(
+                inode.file_type(),
+                Some(
+                    crate::FileType::Fifo
+                        | crate::FileType::Character
+                        | crate::FileType::Block
+                        | crate::FileType::Socket
+                )
+            )
+        {
             return Ok(FileLayout {
                 runs: Vec::new(),
                 metadata: Vec::new(),

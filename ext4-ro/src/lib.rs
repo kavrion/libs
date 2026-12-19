@@ -29,18 +29,21 @@ mod device;
 mod dir;
 mod extent;
 mod group;
+mod htree;
 mod inode;
 mod layout;
 mod metadata;
 mod mutate;
 mod path;
 mod rename;
+mod special;
 mod superblock;
 #[cfg(test)]
 mod tests;
 mod truncate;
 mod write;
 mod write_at;
+mod xattr;
 
 use alloc::vec::Vec;
 
@@ -64,6 +67,10 @@ pub use superblock::{
     STATE_ERROR, STATE_VALID, Superblock,
 };
 pub use write::CreateOptions;
+pub use xattr::{
+    XATTR_CREATE, XATTR_INDEX_POSIX_ACL_ACCESS, XATTR_INDEX_POSIX_ACL_DEFAULT,
+    XATTR_INDEX_SECURITY, XATTR_INDEX_TRUSTED, XATTR_INDEX_USER, XATTR_MAGIC, XATTR_REPLACE,
+};
 
 /// ext4 superblock magic (`0xEF53`) at superblock offset 56.
 pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;

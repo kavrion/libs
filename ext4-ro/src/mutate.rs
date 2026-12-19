@@ -16,7 +16,7 @@ use crate::checksum;
 use crate::device::zeroed_vec;
 use crate::dir;
 use crate::extent::ExtentRun;
-use crate::inode::{EXTENTS_FL, FAST_SYMLINK_MAX, INDEX_FL};
+use crate::inode::{EXTENTS_FL, FAST_SYMLINK_MAX};
 use crate::write::CreateOptions;
 use crate::{
     EXT4_LINK_MAX, Error, Ext4, Inode, MAX_SYMLINK_TARGET, WritableBlockDevice, WriteError,
@@ -430,12 +430,12 @@ impl<D: WritableBlockDevice> Ext4<D> {
     }
 
     fn rmdir_in(&mut self, parent: &Inode, name: &[u8], time: u32) -> Result<(), WriteError> {
-        let target = self.lookup_in_parent(parent, name)?;
+        let mut target = self.lookup_in_parent(parent, name)?;
         if !target.is_dir() {
             return Err(Error::NotADirectory.into());
         }
-        if target.flags & INDEX_FL != 0 {
-            return Err(Error::UnsupportedFeature.into());
+        if target.flags & crate::INDEX_FL != 0 {
+            self.make_linear_directory(&mut target)?;
         }
         if !self.dir_is_empty(&target)? {
             return Err(WriteError::NotEmpty);

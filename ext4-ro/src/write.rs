@@ -122,20 +122,21 @@ impl<D: WritableBlockDevice> Ext4<D> {
         if !parent.is_dir() {
             return Err(Error::NotADirectory.into());
         }
+        let mut parent = parent;
         if parent.flags & INDEX_FL != 0 {
-            return Err(Error::UnsupportedFeature.into());
+            self.make_linear_directory(&mut parent)?;
         }
         Ok((parent, name.as_bytes().to_vec()))
     }
 
     /// Resolve and validate a parent directory inode for a namespace mutation.
     pub(crate) fn parent_for_mutation(&mut self, parent_ino: u32) -> Result<Inode, WriteError> {
-        let parent = self.inode(parent_ino)?;
+        let mut parent = self.inode(parent_ino)?;
         if !parent.is_dir() {
             return Err(Error::NotADirectory.into());
         }
         if parent.flags & INDEX_FL != 0 {
-            return Err(Error::UnsupportedFeature.into());
+            self.make_linear_directory(&mut parent)?;
         }
         Ok(parent)
     }

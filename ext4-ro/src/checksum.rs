@@ -48,7 +48,8 @@ pub(crate) fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
-/// Feed `len` zero bytes into a CRC32c state.
+/// Feed `len` zero bytes into a CRC32c state (kept for unit tests).
+#[cfg(test)]
 pub(crate) fn crc32c_zeros(mut crc: u32, mut len: usize) -> u32 {
     const ZEROS: [u8; 64] = [0u8; 64];
     while len >= ZEROS.len() {
@@ -187,7 +188,7 @@ pub(crate) fn inode_csum(superblock: &Superblock, ino: u32, raw: &[u8]) -> Resul
         128
     };
     crc = crc32c(crc, raw.get(126..extended).ok_or(Error::Corrupted)?);
-    crc = crc32c_zeros(crc, raw.len() - extended);
+    crc = crc32c(crc, raw.get(extended..).ok_or(Error::Corrupted)?);
     Ok(crc)
 }
 
