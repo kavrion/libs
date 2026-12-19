@@ -51,13 +51,15 @@ impl<D: WritableBlockDevice> Ext4<D> {
             return Err(WriteError::FileTooLarge);
         }
         if new_size == inode.size {
-            return self
+            let updated = self
                 .update_inode(inode.ino, |inode| {
                     inode.ctime = time;
                     inode.mtime = time;
                     Ok(())
                 })
-                .map_err(WriteError::from);
+                .map_err(WriteError::from)?;
+            self.flush()?;
+            return Ok(updated);
         }
         let layout = self.read_file_layout(inode)?;
         if new_size < inode.size {

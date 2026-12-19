@@ -19,6 +19,15 @@ Incluido:
 - `truncate`/`set_len` a cualquier tamano, con liberacion y zero-fill.
 - Crecimiento de directorios lineales y ficheros multi-extent con arbol de
   extents de un nivel (raiz -> hojas).
+- `write_file_at`: escritura in-place por inodo/rango (solo bloques tocados,
+  asignacion de huecos/cola, `write_fs_blocks` por runs y reconstruccion del
+  mapa solo cuando cambian bloques o tamano).
+- API por inodo (`create_file_at`, `mkdir_at`, `symlink_at`, `hardlink_at`,
+  `unlink_at`, `rmdir_at`, `rename_at`, `readlink_ino`) para mutar sin
+  resolver rutas completas ni repetir la busqueda del padre.
+- Reutilizacion del ultimo bloque de tabla de inodos en `inode`/
+  `read_inode_raw` y omision de la escritura de inodo en `update_inode` si la
+  mutacion no cambia ningun campo.
 
 Excluido deliberadamente: journal/replay, htree, cuotas, xattrs/ACLs,
 ficheros especiales, `fallocate`, escritura en huecos sparse y consistencia
@@ -111,8 +120,9 @@ aviso de `low dtime` de `e2fsck`.
 - Reapertura solo-lectura y `e2fsck -fn` tras cada escenario, ademas de
   comprobaciones de contadores libres.
 
-La suite completa de `ext4-ro` suma 31 tests (unitarios de `src/tests/` e
-integracion de `tests/`).
+La suite completa de `ext4-ro` suma 112 tests (77 unitarios de `src/tests/` y
+35 de integracion en `tests/`, incluido `tests/at_api.rs` para las operaciones
+por inodo).
 
 ## Integracion actual en kernel-fs y pendientes
 
@@ -123,7 +133,9 @@ adaptador monta la raiz, traduce `lookup`/`readdir`/`read`/`write`/`create`/
 caches por montaje (bloques, inodos con `Weak<InodeSlot>` y directorios
 `dir_cache.rs`); los metadatos mutados en memoria aun no se persisten en disco.
 `readdir_inode(ino)` permite listar un directorio ya resuelto sin repetir el
-path walk y lo usa el adaptador para poblar la cache de directorios.
+path walk y lo usa el adaptador para poblar la cache de directorios;
+`for_each_entry_in(ino, visit)` recorre el directorio en streaming por bloques
+con nombre prestado y es la base del snapshot cacheado de `readdir_cached`.
 
 Pendientes de la libreria y de su integracion:
 
@@ -132,5 +144,5 @@ Pendientes de la libreria y de su integracion:
 2. Soporte htree si se quieren directorios muy grandes sin rechazar mutaciones.
 3. Persistencia en disco de `mode`/`owner`/tiempos (hoy `kernel-fs` los guarda
    como overrides en memoria por montaje) y coherencia con este parser.
-4. Primitiva de escritura por bloques que evite la reescritura completa de cada
-   write offset.
+4. ~~Primitiva de escritura por bloques que evite la reescritura completa de cada
+   write offset.~~ Resuelto con `Ext4::write_file_at` y `write_fs_blocks`.

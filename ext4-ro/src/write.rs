@@ -128,12 +128,44 @@ impl<D: WritableBlockDevice> Ext4<D> {
         Ok((parent, name.as_bytes().to_vec()))
     }
 
-    pub(crate) fn prepare_create(&mut self, path: &str) -> Result<(Inode, Vec<u8>), WriteError> {
-        let (parent, name) = self.write_parent(path)?;
-        let name_str = core::str::from_utf8(&name).map_err(|_| Error::InvalidName)?;
-        match self.lookup(parent.ino, name_str) {
+    /// Resolve and validate a parent directory inode for a namespace mutation.
+    pub(crate) fn parent_for_mutation(&mut self, parent_ino: u32) -> Result<Inode, WriteError> {
+        let parent = self.inode(parent_ino)?;
+        if !parent.is_dir() {
+            return Err(Error::NotADirectory.into());
+        }
+        if parent.flags & INDEX_FL != 0 {
+            return Err(Error::UnsupportedFeature.into());
+        }
+        Ok(parent)
+    }
+
+    /// Validate one child name supplied to an inode-addressed mutation.
+    pub(crate) fn validate_child_name(name: &str) -> Result<(), WriteError> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            return Err(Error::InvalidName.into());
+        }
+        if name.len() > MAX_NAME_LEN {
+            return Err(Error::NameTooLong.into());
+        }
+        Ok(())
+    }
+
+    /// Reject an existing entry when creating or linking a new name.
+    pub(crate) fn ensure_absent_in(
+        &mut self,
+        parent: &Inode,
+        name: &[u8],
+    ) -> Result<(), WriteError> {
+        let name_str = core::str::from_utf8(name).map_err(|_| Error::InvalidName)?;
+        match self.lookup_child(parent, name_str.as_bytes()) {
             Ok(_) => Err(WriteError::AlreadyExists),
-            Err(Error::NotFound) => Ok((parent, name)),
+            Err(Error::NotFound) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -145,7 +177,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
         name: &[u8],
     ) -> Result<Inode, WriteError> {
         let name = core::str::from_utf8(name).map_err(|_| Error::InvalidName)?;
-        Ok(self.lookup(parent.ino, name)?)
+        Ok(self.lookup_child(parent, name.as_bytes())?)
     }
 
     fn build_new_file(
@@ -241,7 +273,43 @@ impl<D: WritableBlockDevice> Ext4<D> {
         data: &[u8],
     ) -> Result<Inode, WriteError> {
         self.ensure_write_supported()?;
-        let (parent, name) = self.prepare_create(path)?;
+        let (parent, name) = self.write_parent(path)?;
+        self.create_file_in(&parent, &name, options, data)
+    }
+
+    /// Create an empty regular file inside an existing directory identified by
+    /// inode number, skipping path resolution.
+    pub fn create_file_at(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
+        self.create_file_with_data_at(parent_ino, name, options, &[])
+    }
+
+    /// Create a regular file with initial contents inside a directory inode.
+    pub fn create_file_with_data_at(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        options: &CreateOptions,
+        data: &[u8],
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let parent = self.parent_for_mutation(parent_ino)?;
+        self.create_file_in(&parent, name.as_bytes(), options, data)
+    }
+
+    fn create_file_in(
+        &mut self,
+        parent: &Inode,
+        name: &[u8],
+        options: &CreateOptions,
+        data: &[u8],
+    ) -> Result<Inode, WriteError> {
+        self.ensure_absent_in(parent, name)?;
         let ino = self.allocate_inode()?;
         let inode = match self.build_new_file(ino, options, data) {
             Ok(inode) => inode,
@@ -258,7 +326,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 return Err(error.into());
             }
         };
-        if let Err(error) = self.insert_dir_entry(&parent, &name, ino, file_type, options.time) {
+        if let Err(error) = self.insert_dir_entry(parent, name, ino, file_type, options.time) {
             let _ = self.free_inode_data(&inode);
             let _ = self.free_inode(ino);
             return Err(error);
@@ -338,15 +406,15 @@ impl<D: WritableBlockDevice> Ext4<D> {
         if parent.flags & INDEX_FL != 0 {
             return Err(Error::UnsupportedFeature.into());
         }
-        let data = self.read_dir_data(parent)?;
         let block_size = self.block_size as usize;
-        if block_size == 0 || data.len() % block_size != 0 {
+        if block_size == 0 || parent.size % u64::from(self.block_size) != 0 {
             return Err(Error::Corrupted.into());
         }
-        for index in 0..data.len() / block_size {
-            let start = index.checked_mul(block_size).ok_or(Error::Corrupted)?;
-            let end = start.checked_add(block_size).ok_or(Error::Corrupted)?;
-            let mut block = data.get(start..end).ok_or(Error::Corrupted)?.to_vec();
+        let blocks = parent.size / u64::from(self.block_size);
+        let mut block = zeroed_vec(block_size)?;
+        for index in 0..blocks {
+            let physical = inode::map_block(self, parent, index)?.ok_or(Error::Corrupted)?;
+            self.read_fs_block(physical, &mut block)?;
             if dir::insert_entry(&mut block, name, ino, file_type)? {
                 checksum::dirblock_set(
                     &self.superblock,
@@ -354,8 +422,6 @@ impl<D: WritableBlockDevice> Ext4<D> {
                     parent.generation,
                     &mut block,
                 )?;
-                let physical =
-                    inode::map_block(self, parent, index as u64)?.ok_or(Error::Corrupted)?;
                 self.touch_inode_times(parent.ino, time)?;
                 return Ok(self.write_fs_block(physical, &block)?);
             }
@@ -436,15 +502,15 @@ impl<D: WritableBlockDevice> Ext4<D> {
         if directory.flags & INDEX_FL != 0 {
             return Err(Error::UnsupportedFeature.into());
         }
-        let data = self.read_dir_data(directory)?;
         let block_size = self.block_size as usize;
-        if block_size == 0 || data.len() % block_size != 0 {
+        if block_size == 0 || directory.size % u64::from(self.block_size) != 0 {
             return Err(Error::Corrupted.into());
         }
-        for index in 0..data.len() / block_size {
-            let start = index.checked_mul(block_size).ok_or(Error::Corrupted)?;
-            let end = start.checked_add(block_size).ok_or(Error::Corrupted)?;
-            let mut block = data.get(start..end).ok_or(Error::Corrupted)?.to_vec();
+        let blocks = directory.size / u64::from(self.block_size);
+        let mut block = zeroed_vec(block_size)?;
+        for index in 0..blocks {
+            let physical = inode::map_block(self, directory, index)?.ok_or(Error::Corrupted)?;
+            self.read_fs_block(physical, &mut block)?;
             let Some(removed) = dir::remove_entry(&mut block, name)? else {
                 continue;
             };
@@ -454,8 +520,6 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 directory.generation,
                 &mut block,
             )?;
-            let physical =
-                inode::map_block(self, directory, index as u64)?.ok_or(Error::Corrupted)?;
             self.touch_inode_times(directory.ino, time)?;
             self.write_fs_block(physical, &block)?;
             return Ok((removed.inode, removed.file_type));
@@ -475,15 +539,15 @@ impl<D: WritableBlockDevice> Ext4<D> {
         if directory.flags & INDEX_FL != 0 {
             return Err(Error::UnsupportedFeature.into());
         }
-        let data = self.read_dir_data(directory)?;
         let block_size = self.block_size as usize;
-        if block_size == 0 || data.len() % block_size != 0 {
+        if block_size == 0 || directory.size % u64::from(self.block_size) != 0 {
             return Err(Error::Corrupted.into());
         }
-        for index in 0..data.len() / block_size {
-            let start = index.checked_mul(block_size).ok_or(Error::Corrupted)?;
-            let end = start.checked_add(block_size).ok_or(Error::Corrupted)?;
-            let mut block = data.get(start..end).ok_or(Error::Corrupted)?.to_vec();
+        let blocks = directory.size / u64::from(self.block_size);
+        let mut block = zeroed_vec(block_size)?;
+        for index in 0..blocks {
+            let physical = inode::map_block(self, directory, index)?.ok_or(Error::Corrupted)?;
+            self.read_fs_block(physical, &mut block)?;
             if !dir::set_entry_inode(&mut block, name, ino, file_type)? {
                 continue;
             }
@@ -493,8 +557,6 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 directory.generation,
                 &mut block,
             )?;
-            let physical =
-                inode::map_block(self, directory, index as u64)?.ok_or(Error::Corrupted)?;
             self.touch_inode_times(directory.ino, time)?;
             self.write_fs_block(physical, &block)?;
             return Ok(());

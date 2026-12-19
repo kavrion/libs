@@ -31,9 +31,13 @@ impl DirEntry {
     }
 }
 
-fn scan_block(
+/// Decode one directory block without allocating per-entry names.
+///
+/// The visitor receives the entry name as a borrowed slice valid for the
+/// duration of the call. Validation matches the owning [`DirEntry`] iterator.
+pub(crate) fn for_each_entry_block(
     block: &[u8],
-    mut visit: impl FnMut(DirEntry) -> Result<(), Error>,
+    mut visit: impl FnMut(u32, FileType, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut offset = 0usize;
     while offset < block.len() {
@@ -64,16 +68,25 @@ fn scan_block(
                 return Err(Error::Corrupted);
             }
             if name_len > 0 {
-                visit(DirEntry {
-                    inode,
-                    file_type,
-                    name: name.to_vec(),
-                })?;
+                visit(inode, file_type, name)?;
             }
         }
         offset = entry_end;
     }
     Ok(())
+}
+
+fn scan_block(
+    block: &[u8],
+    mut visit: impl FnMut(DirEntry) -> Result<(), Error>,
+) -> Result<(), Error> {
+    for_each_entry_block(block, |inode, file_type, name| {
+        visit(DirEntry {
+            inode,
+            file_type,
+            name: name.to_vec(),
+        })
+    })
 }
 
 /// Iterate a directory image block by block.
@@ -388,12 +401,52 @@ pub(crate) fn lookup_in(data: &[u8], block_size: usize, name: &[u8]) -> Result<O
     if name.is_empty() || name.len() > MAX_NAME_LEN || name.contains(&b'/') || name.contains(&0) {
         return Err(Error::InvalidName);
     }
-    let mut found = None;
-    for_each_entry(data, block_size, |entry| {
-        if found.is_none() && entry.name == name {
-            found = Some(entry.inode);
+    if block_size == 0 || data.len() % block_size != 0 {
+        return Err(Error::Corrupted);
+    }
+    for block in data.chunks_exact(block_size) {
+        let mut offset = 0usize;
+        while offset < block.len() {
+            let header_end = offset.checked_add(DIR_ENTRY_MIN).ok_or(Error::Corrupted)?;
+            if header_end > block.len() {
+                return Err(Error::Corrupted);
+            }
+            let inode = le_u32(block, offset)?;
+            let rec_len = usize::from(le_u16(block, offset + 4)?);
+            let name_len = usize::from(block[offset + 6]);
+            let kind = block[offset + 7];
+            if rec_len < DIR_ENTRY_MIN || rec_len % 4 != 0 {
+                return Err(Error::Corrupted);
+            }
+            let entry_end = offset.checked_add(rec_len).ok_or(Error::Corrupted)?;
+            if entry_end > block.len() {
+                return Err(Error::Corrupted);
+            }
+            if inode == 0
+                && rec_len == DIR_ENTRY_TAIL
+                && name_len == 0
+                && kind == DIR_TAIL_FILETYPE
+                && entry_end == block.len()
+            {
+                break;
+            }
+            if inode != 0 {
+                let payload = rec_len - DIR_ENTRY_MIN;
+                if name_len > payload || name_len > MAX_NAME_LEN {
+                    return Err(Error::Corrupted);
+                }
+                let name_start = offset + DIR_ENTRY_MIN;
+                let name_end = name_start.checked_add(name_len).ok_or(Error::Corrupted)?;
+                let candidate = block.get(name_start..name_end).ok_or(Error::Corrupted)?;
+                if candidate.contains(&0) || candidate.contains(&b'/') {
+                    return Err(Error::Corrupted);
+                }
+                if candidate == name {
+                    return Ok(Some(inode));
+                }
+            }
+            offset = entry_end;
         }
-        Ok(())
-    })?;
-    Ok(found)
+    }
+    Ok(None)
 }

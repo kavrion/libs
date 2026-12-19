@@ -7,6 +7,10 @@
 //! `bg_used_dirs_count` consistent, and free data/metadata blocks before
 //! releasing the inode. There is no journal and no crash-consistency promise:
 //! a power loss in the middle of an operation can leave the image dirty.
+//!
+//! Every operation is available by path and by parent inode number: the
+//! inode-addressed entry points skip path resolution and parent re-lookups for
+//! callers that already hold the directory inode.
 
 use crate::checksum;
 use crate::device::zeroed_vec;
@@ -25,7 +29,30 @@ impl<D: WritableBlockDevice> Ext4<D> {
     /// and one `bg_used_dirs_count` unit.
     pub fn mkdir(&mut self, path: &str, options: &CreateOptions) -> Result<Inode, WriteError> {
         self.ensure_write_supported()?;
-        let (parent, name) = self.prepare_create(path)?;
+        let (parent, name) = self.write_parent(path)?;
+        self.mkdir_in(&parent, &name, options)
+    }
+
+    /// Create a directory inside a parent identified by inode number.
+    pub fn mkdir_at(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let parent = self.parent_for_mutation(parent_ino)?;
+        self.mkdir_in(&parent, name.as_bytes(), options)
+    }
+
+    fn mkdir_in(
+        &mut self,
+        parent: &Inode,
+        name: &[u8],
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_absent_in(parent, name)?;
         let ino = self.allocate_inode()?;
         let block_size = self.block_size as usize;
         let data_block = match self.allocate_block() {
@@ -128,7 +155,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             let _ = self.free_inode(ino);
             return Err(error.into());
         }
-        if let Err(error) = self.insert_dir_entry(&parent, &name, ino, file_type, options.time) {
+        if let Err(error) = self.insert_dir_entry(parent, name, ino, file_type, options.time) {
             let _ = self.adjust_used_dirs(ino, false);
             let _ = self.adjust_inode_links(parent.ino, -1, options.time);
             let _ = self.free_inode_data(&inode);
@@ -150,11 +177,36 @@ impl<D: WritableBlockDevice> Ext4<D> {
         options: &CreateOptions,
     ) -> Result<Inode, WriteError> {
         self.ensure_write_supported()?;
+        let (parent, name) = self.write_parent(path)?;
+        self.symlink_in(&parent, &name, target, options)
+    }
+
+    /// Create a symbolic link inside a parent identified by inode number.
+    pub fn symlink_at(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        target: &str,
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let parent = self.parent_for_mutation(parent_ino)?;
+        self.symlink_in(&parent, name.as_bytes(), target, options)
+    }
+
+    fn symlink_in(
+        &mut self,
+        parent: &Inode,
+        name: &[u8],
+        target: &str,
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
         if target.is_empty() || target.len() > MAX_SYMLINK_TARGET || target.as_bytes().contains(&0)
         {
             return Err(Error::InvalidArgument.into());
         }
-        let (parent, name) = self.prepare_create(path)?;
+        self.ensure_absent_in(parent, name)?;
         let ino = self.allocate_inode()?;
         let inode = match self.build_new_symlink(ino, options, target.as_bytes()) {
             Ok(inode) => inode,
@@ -171,7 +223,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 return Err(error.into());
             }
         };
-        if let Err(error) = self.insert_dir_entry(&parent, &name, ino, file_type, options.time) {
+        if let Err(error) = self.insert_dir_entry(parent, name, ino, file_type, options.time) {
             let _ = self.free_inode_data(&inode);
             let _ = self.free_inode(ino);
             return Err(error);
@@ -275,16 +327,42 @@ impl<D: WritableBlockDevice> Ext4<D> {
     ) -> Result<Inode, WriteError> {
         self.ensure_write_supported()?;
         let source = self.resolve_path(existing, false)?;
+        let (parent, name) = self.write_parent(new_path)?;
+        self.hardlink_in(&source, &parent, &name, time)
+    }
+
+    /// Create a hard link by source inode number and destination parent inode.
+    pub fn hardlink_at(
+        &mut self,
+        source_ino: u32,
+        new_parent_ino: u32,
+        name: &str,
+        time: u32,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let source = self.inode(source_ino)?;
+        let parent = self.parent_for_mutation(new_parent_ino)?;
+        self.hardlink_in(&source, &parent, name.as_bytes(), time)
+    }
+
+    fn hardlink_in(
+        &mut self,
+        source: &Inode,
+        parent: &Inode,
+        name: &[u8],
+        time: u32,
+    ) -> Result<Inode, WriteError> {
         if source.is_dir() {
             return Err(WriteError::IsADirectory);
         }
         if source.links_count >= EXT4_LINK_MAX {
             return Err(WriteError::TooManyLinks);
         }
-        let (parent, name) = self.prepare_create(new_path)?;
-        let file_type = self.dir_type_of(&source)?;
+        self.ensure_absent_in(parent, name)?;
+        let file_type = self.dir_type_of(source)?;
         let updated = self.adjust_inode_links(source.ino, 1, time)?;
-        if let Err(error) = self.insert_dir_entry(&parent, &name, source.ino, file_type, time) {
+        if let Err(error) = self.insert_dir_entry(parent, name, source.ino, file_type, time) {
             let _ = self.adjust_inode_links(source.ino, -1, time);
             return Err(error);
         }
@@ -297,7 +375,19 @@ impl<D: WritableBlockDevice> Ext4<D> {
     pub fn unlink(&mut self, path: &str, time: u32) -> Result<(), WriteError> {
         self.ensure_write_supported()?;
         let (parent, name) = self.write_parent(path)?;
-        let target = self.lookup_in_parent(&parent, &name)?;
+        self.unlink_in(&parent, &name, time)
+    }
+
+    /// Remove a non-directory entry from a parent identified by inode number.
+    pub fn unlink_at(&mut self, parent_ino: u32, name: &str, time: u32) -> Result<(), WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let parent = self.parent_for_mutation(parent_ino)?;
+        self.unlink_in(&parent, name.as_bytes(), time)
+    }
+
+    fn unlink_in(&mut self, parent: &Inode, name: &[u8], time: u32) -> Result<(), WriteError> {
+        let target = self.lookup_in_parent(parent, name)?;
         if target.is_dir() {
             return Err(WriteError::IsADirectory);
         }
@@ -306,7 +396,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
         } else {
             None
         };
-        let (removed, _file_type) = self.remove_dir_entry(&parent, &name, time)?;
+        let (removed, _file_type) = self.remove_dir_entry(parent, name, time)?;
         if removed != target.ino {
             return Err(Error::Corrupted.into());
         }
@@ -328,7 +418,19 @@ impl<D: WritableBlockDevice> Ext4<D> {
     pub fn rmdir(&mut self, path: &str, time: u32) -> Result<(), WriteError> {
         self.ensure_write_supported()?;
         let (parent, name) = self.write_parent(path)?;
-        let target = self.lookup_in_parent(&parent, &name)?;
+        self.rmdir_in(&parent, &name, time)
+    }
+
+    /// Remove an empty directory entry from a parent identified by inode.
+    pub fn rmdir_at(&mut self, parent_ino: u32, name: &str, time: u32) -> Result<(), WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let parent = self.parent_for_mutation(parent_ino)?;
+        self.rmdir_in(&parent, name.as_bytes(), time)
+    }
+
+    fn rmdir_in(&mut self, parent: &Inode, name: &[u8], time: u32) -> Result<(), WriteError> {
+        let target = self.lookup_in_parent(parent, name)?;
         if !target.is_dir() {
             return Err(Error::NotADirectory.into());
         }
@@ -339,7 +441,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             return Err(WriteError::NotEmpty);
         }
         let layout = self.read_file_layout(&target)?;
-        let (removed, _file_type) = self.remove_dir_entry(&parent, &name, time)?;
+        let (removed, _file_type) = self.remove_dir_entry(parent, name, time)?;
         if removed != target.ino {
             return Err(Error::Corrupted.into());
         }

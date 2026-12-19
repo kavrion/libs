@@ -10,8 +10,8 @@ use crate::device;
 use crate::dir;
 use crate::inode;
 use crate::{
-    BlockDevice, EXT4_ROOT_INO, Error, Ext4, Inode, MAX_NAME_LEN, MAX_PATH_LEN, MAX_SYMLINK_DEPTH,
-    MAX_SYMLINK_TARGET,
+    BlockDevice, EXT4_ROOT_INO, Error, Ext4, FileType, Inode, MAX_NAME_LEN, MAX_PATH_LEN,
+    MAX_SYMLINK_DEPTH, MAX_SYMLINK_TARGET,
 };
 
 impl<D: BlockDevice> Ext4<D> {
@@ -44,6 +44,12 @@ impl<D: BlockDevice> Ext4<D> {
         self.readlink_inode(&inode)
     }
 
+    /// Read a symlink target by inode number.
+    pub fn readlink_ino(&mut self, ino: u32) -> Result<Vec<u8>, Error> {
+        let inode = self.inode(ino)?;
+        self.readlink_inode(&inode)
+    }
+
     /// List a directory. Entries `.` and `..` are returned when present.
     pub fn readdir(&mut self, path: &str) -> Result<Vec<dir::DirEntry>, Error> {
         let inode = self.resolve_path(path, true)?;
@@ -53,21 +59,70 @@ impl<D: BlockDevice> Ext4<D> {
     /// List a directory by inode number, avoiding a path walk for callers that
     /// already resolved the directory.
     pub fn readdir_inode(&mut self, ino: u32) -> Result<Vec<dir::DirEntry>, Error> {
-        let inode = self.inode(ino)?;
-        self.readdir_inode_checked(&inode)
-    }
-
-    fn readdir_inode_checked(&mut self, inode: &Inode) -> Result<Vec<dir::DirEntry>, Error> {
-        if !inode.is_dir() {
-            return Err(Error::NotADirectory);
-        }
-        let data = self.read_dir_data(inode)?;
         let mut entries = Vec::new();
-        dir::for_each_entry(&data, self.block_size as usize, |entry| {
-            entries.push(entry);
+        self.for_each_entry_in(ino, |inode, file_type, name| {
+            entries.push(dir::DirEntry {
+                inode,
+                file_type,
+                name: name.to_vec(),
+            });
             Ok(())
         })?;
         Ok(entries)
+    }
+
+    fn readdir_inode_checked(&mut self, inode: &Inode) -> Result<Vec<dir::DirEntry>, Error> {
+        self.readdir_inode(inode.ino)
+    }
+
+    /// Stream directory entries by inode without allocating one name buffer
+    /// per entry and without loading the whole directory into memory.
+    ///
+    /// The visitor gets `(inode, file_type, name)` with a borrowed name slice
+    /// that is only valid during the call. Directory data is fetched in
+    /// bounded aligned chunks so large htree directories still issue bulk
+    /// contiguous reads while memory use stays constant.
+    pub fn for_each_entry_in(
+        &mut self,
+        ino: u32,
+        mut visit: impl FnMut(u32, FileType, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        const CHUNK_BYTES: usize = 128 * 1024;
+        let inode = self.inode(ino)?;
+        if !inode.is_dir() {
+            return Err(Error::NotADirectory);
+        }
+        let block_size_u64 = u64::from(self.block_size);
+        if block_size_u64 == 0 || inode.size % block_size_u64 != 0 {
+            return Err(Error::Corrupted);
+        }
+        let block_size = usize::try_from(block_size_u64).map_err(|_| Error::Corrupted)?;
+        let total = usize::try_from(inode.size).map_err(|_| Error::Corrupted)?;
+        if total == 0 {
+            return Ok(());
+        }
+        let chunk_blocks = CHUNK_BYTES.div_ceil(block_size).max(1);
+        let chunk_bytes = chunk_blocks
+            .checked_mul(block_size)
+            .ok_or(Error::OutOfBounds)?;
+        let buffer_len = core::cmp::min(chunk_bytes, total);
+        let mut buffer = device::zeroed_vec(buffer_len)?;
+        let mut offset = 0usize;
+        while offset < total {
+            let remaining = total - offset;
+            let take = core::cmp::min(remaining, buffer_len);
+            let chunk = buffer.get_mut(..take).ok_or(Error::Corrupted)?;
+            let offset_u64 = u64::try_from(offset).map_err(|_| Error::OutOfBounds)?;
+            self.read_inode_at(&inode, offset_u64, chunk)?;
+            if take % block_size != 0 {
+                return Err(Error::Corrupted);
+            }
+            for block in chunk.chunks_exact(block_size) {
+                dir::for_each_entry_block(block, &mut visit)?;
+            }
+            offset += take;
+        }
+        Ok(())
     }
 
     /// Read a whole regular file.
@@ -184,13 +239,24 @@ impl<D: BlockDevice> Ext4<D> {
         stack.pop().ok_or(Error::Corrupted)
     }
 
-    fn lookup_child(&mut self, directory: &Inode, name: &[u8]) -> Result<Inode, Error> {
+    pub(crate) fn lookup_child(&mut self, directory: &Inode, name: &[u8]) -> Result<Inode, Error> {
         if !directory.is_dir() {
             return Err(Error::NotADirectory);
         }
-        let data = self.read_dir_data(directory)?;
-        let ino = dir::lookup_in(&data, self.block_size as usize, name)?.ok_or(Error::NotFound)?;
-        self.inode(ino)
+        let block_size = u64::from(self.block_size);
+        if block_size == 0 || directory.size % block_size != 0 {
+            return Err(Error::Corrupted);
+        }
+        let blocks = directory.size / block_size;
+        let mut buffer = device::zeroed_vec(self.block_size as usize)?;
+        for logical in 0..blocks {
+            let physical = inode::map_block(self, directory, logical)?.ok_or(Error::Corrupted)?;
+            self.read_fs_block(physical, &mut buffer)?;
+            if let Some(ino) = dir::lookup_in(&buffer, self.block_size as usize, name)? {
+                return self.inode(ino);
+            }
+        }
+        Err(Error::NotFound)
     }
 
     pub(crate) fn read_dir_data(&mut self, directory: &Inode) -> Result<Vec<u8>, Error> {
@@ -204,7 +270,7 @@ impl<D: BlockDevice> Ext4<D> {
         Ok(data)
     }
 
-    fn readlink_inode(&mut self, inode: &Inode) -> Result<Vec<u8>, Error> {
+    pub(crate) fn readlink_inode(&mut self, inode: &Inode) -> Result<Vec<u8>, Error> {
         if !inode.is_symlink() {
             return Err(Error::NotASymlink);
         }
@@ -225,22 +291,79 @@ impl<D: BlockDevice> Ext4<D> {
         if buf.is_empty() {
             return Ok(());
         }
-        let block_size = u64::from(self.block_size);
-        let mut block = device::zeroed_vec(self.block_size as usize)?;
+        let block_size_u64 = u64::from(self.block_size);
+        if block_size_u64 == 0 {
+            return Err(Error::InvalidSuperblock);
+        }
+        let block_size = self.block_size as usize;
+        let mut block: Option<Vec<u8>> = None;
         let mut done = 0usize;
         while done < buf.len() {
             let done_u64 = u64::try_from(done).map_err(|_| Error::OutOfBounds)?;
             let position = offset.checked_add(done_u64).ok_or(Error::OutOfBounds)?;
-            let logical = position / block_size;
+            let logical = position / block_size_u64;
             let in_block =
-                usize::try_from(position % block_size).map_err(|_| Error::OutOfBounds)?;
+                usize::try_from(position % block_size_u64).map_err(|_| Error::OutOfBounds)?;
             let remaining = buf.len() - done;
-            let take = core::cmp::min(self.block_size as usize - in_block, remaining);
+            if in_block == 0 && remaining >= block_size {
+                let full_blocks = remaining / block_size;
+                let end_logical = logical
+                    .checked_add(u64::try_from(full_blocks).map_err(|_| Error::OutOfBounds)?)
+                    .ok_or(Error::OutOfBounds)?;
+                let mut cursor = logical;
+                while cursor < end_logical {
+                    match inode::map_block(self, inode, cursor)? {
+                        None => {
+                            let out_index = done
+                                + usize::try_from(cursor - logical)
+                                    .map_err(|_| Error::OutOfBounds)?
+                                    * block_size;
+                            let destination = buf
+                                .get_mut(out_index..out_index + block_size)
+                                .ok_or(Error::Corrupted)?;
+                            destination.fill(0);
+                            cursor += 1;
+                        }
+                        Some(physical) => {
+                            let mut run = 1usize;
+                            while cursor
+                                .checked_add(run as u64)
+                                .is_some_and(|next| next < end_logical)
+                            {
+                                let next = inode::map_block(self, inode, cursor + run as u64)?;
+                                if next == physical.checked_add(run as u64) {
+                                    run += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let out_index = done
+                                + usize::try_from(cursor - logical)
+                                    .map_err(|_| Error::OutOfBounds)?
+                                    * block_size;
+                            let out_len = run.checked_mul(block_size).ok_or(Error::Corrupted)?;
+                            let destination = buf
+                                .get_mut(out_index..out_index + out_len)
+                                .ok_or(Error::Corrupted)?;
+                            self.read_fs_blocks(physical, destination)?;
+                            cursor += run as u64;
+                        }
+                    }
+                }
+                done += full_blocks * block_size;
+                continue;
+            }
+            let take = core::cmp::min(block_size - in_block, remaining);
             let destination = buf.get_mut(done..done + take).ok_or(Error::Corrupted)?;
-            match inode::map_block(self, inode, logical)? {
+            let mapped = inode::map_block(self, inode, logical)?;
+            match mapped {
                 Some(physical) => {
-                    self.read_fs_block(physical, &mut block)?;
-                    let source = block
+                    if block.is_none() {
+                        block = Some(device::zeroed_vec(block_size)?);
+                    }
+                    let scratch = block.as_mut().ok_or(Error::Corrupted)?;
+                    self.read_fs_block(physical, scratch)?;
+                    let source = scratch
                         .get(in_block..in_block + take)
                         .ok_or(Error::Corrupted)?;
                     destination.copy_from_slice(source);
