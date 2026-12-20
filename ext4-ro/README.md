@@ -1,7 +1,7 @@
 # ext4-ro
 
-Lector ext4 para el kernel de X Linux con **soporte de escritura acotado
-(fase 2)**. Vive en `/libs` y es miembro del workspace raíz
+Lector ext4 para el kernel Kavrion con **soporte de escritura acotado
+(fase 2)**. Vive en `libs/` y es miembro del workspace raíz
 (`members = [..., "libs/ext4-ro"]`) para compilar y testear junto al kernel; no
 depende del kernel, de `kernel-core` ni de hardware, y no usa crates externos.
 
@@ -175,8 +175,9 @@ Lectura:
 - Inodos con tamano de 64 bits, uid/gid altos, `i_blocks`, flags y `i_block`.
 - Extents con profundidad 0..5, huecos sparse y extents unwritten.
 - Mapa legacy: 12 directos, simple, doble y triple indirecto.
-- Directorios lineales (htree se recorre como bloques), `.` y `..`, `rec_len` y
-  `name_len` validados.
+- Directorios lineales y htree leídos como bloques (`.`, `..`, `rec_len` y
+  `name_len` validados); en mutaciones, los htree de profundidad 0 se convierten
+  a lineales y los de profundidad mayor se rechazan.
 - Rutas absolutas/relativas a root (inodo 2), `.`, `..`, symlinks rapidos y
   lentos, maximo 40 enlaces.
 
@@ -226,8 +227,10 @@ Rechazado con error tipado:
   `compression`, `journal_dev`.
 - Imagenes sucias o con `RECOVER` pendiente (no hay replay de journal).
 - Inodos eliminados, tipos desconocidos, inodos inline o cifrados.
-- Cualquier mutacion de directorios indexados (htree): no se mantiene el indice
-  y se devuelve `WriteError::Filesystem(Error::UnsupportedFeature)`.
+- Htree de profundidad mayor que 0 en mutaciones: no se mantiene el indice y se
+  devuelve `WriteError::Filesystem(Error::UnsupportedFeature)`; los de
+  profundidad 0 se convierten de forma segura a lineales. Tampoco se convierte
+  un directorio lineal a htree ni se admiten xattrs `EA_INODE`.
 - Extents unwritten, arboles de extents con profundidad > 1 y ficheros legacy
   con doble/triple indirecto en las operaciones que deben reescribir su mapa
   (`UnsupportedFeature`).
@@ -247,12 +250,15 @@ Rechazado con error tipado:
 - `kernel-fs/src/ext4_fs/inode.rs` mantiene el `MountContext` por montaje y
   `lookup` consulta/llena `dir_cache.rs` usando `readdir_inode(ino)`;
   `ext4_fs/inode_cache.rs` comparte `InodeSlot` con referencias `Weak` y
-  `ext4_fs/meta.rs` guarda overrides de metadata en memoria.
+  `ext4_fs/meta.rs` contiene helpers puros (merge de modo, tiempos, `dev_t` y
+  errores xattr) para persistir metadatos.
 - El VFS monta ext4 por fuente (`/dev/vda1` o `vda1`); el montaje de arranque
-  es `RDONLY` y el RW se pide explicitamente. La escritura fase 2 ya esta
-  cableada al VFS para datos, namespace y `truncate`; los cambios de
-  `mode`/`owner`/tiempos quedan como overrides en memoria porque la libreria
-  no tiene primitiva de escritura de metadata de inodo.
+  es `RDONLY` y el RW se pide explicitamente. La escritura fase 2 esta cableada
+  al VFS para datos, namespace, `truncate`, `mknod` (con `dev_t` persistido),
+  xattrs persistentes (incluidos `security.capability` y ACLs) y metadatos
+  mediante `set_inode_*`/`set_xattr`: `mode`/`owner`/tiempos sobreviven a
+  remontajes y los setters devuelven `EROFS` en montajes de solo lectura. Los
+  nanosegundos no se persisten (segundos).
 - Los smokes `kernel-tests/qemu/ext4-smoke.py` y `ext4-rw-smoke.py` usan
   imagenes reales creadas con `mkfs.ext4`; el primero verifica `ls /mnt` y
   `cat /mnt/hello.txt` y el segundo ejercita create/write/mkdir/rename/append/
@@ -266,10 +272,14 @@ Rechazado con error tipado:
   antes de borrar el origen), pero no hay atomicidad ante caidas.
 - MMP (`INCOMPAT_MMP`) se rechaza en escritura: no se implementa el protocolo
   de multi-mount protection.
-- Sin soporte de htree: los directorios indexados se rechazan en cualquier
-  mutacion. Tampoco se convierten directorios lineales a htree.
-- Sin cuotas, project quotas, xattrs, ACLs, verity, ficheros especiales ni
-  creacion de dispositivos. La contabilidad de quotas no se actualiza.
+- Htree: los directorios `INDEX_FL` de profundidad 0 se convierten a lineales
+  de forma segura al mutar; los de profundidad > 0 se rechazan con
+  `UnsupportedFeature`. Tampoco se convierten directorios lineales a htree.
+- Sin cuotas, project quotas ni verity; la contabilidad de quotas no se
+  actualiza. Los xattrs (`user.*`, `trusted.*`, `security.*`, ACLs
+  `system.posix_acl_*`) y los nodos especiales (`mknod` con `dev_t` en
+  `i_block[0]`) sí se persisten; los xattrs `EA_INODE` se rechazan. Los
+  timestamps se guardan en segundos (sin nanosegundos).
 - Sin escritura en huecos sparse ni conversion de extents unwritten: el nuevo
   contenido se asigna en bloques nuevos. `truncate` conserva los huecos
   existentes y los trata como ceros.
@@ -334,7 +344,9 @@ Los tests de integracion crean imagenes temporales con `mkfs.ext4` y, si
 - Reapertura en modo solo-lectura tras cada grupo de operaciones y verificacion
   del contenido y de los contadores libres.
 - Imagen densa convertida a htree con `e2fsck -D` para verificar que las
-  mutaciones se rechazan sin corromper nada.
+  mutaciones convierten la raiz indexada de profundidad 0 a lineal sin
+  corromper el directorio; los htree de profundidad > 0 se rechazan con
+  `UnsupportedFeature`.
 
 Si `mkfs.ext4` no esta disponible, los tests de imagen se saltan con un mensaje
 y los unitarios siguen ejecutandose. Si `e2fsck` no esta disponible, la
