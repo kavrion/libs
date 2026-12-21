@@ -96,6 +96,13 @@ fn split_xattr_name(name: &str) -> Result<(u8, Vec<u8>), Error> {
     Err(Error::UnsupportedFeature)
 }
 
+fn is_acl_index(index: u8) -> bool {
+    matches!(
+        index,
+        XATTR_INDEX_POSIX_ACL_ACCESS | XATTR_INDEX_POSIX_ACL_DEFAULT
+    )
+}
+
 fn validate_record(record: &XattrRecord) -> Result<(), Error> {
     if record.name.len() > 255 {
         return Err(Error::NameTooLong);
@@ -105,6 +112,11 @@ fn validate_record(record: &XattrRecord) -> Result<(), Error> {
     }
     if prefix_for_index(record.index).is_none() {
         return Err(Error::UnsupportedFeature);
+    }
+    // POSIX ACL xattrs use the special ext4 indices 2/3 with an empty name;
+    // every other attribute index stores a non-empty suffix.
+    if is_acl_index(record.index) != record.name.is_empty() {
+        return Err(Error::InvalidName);
     }
     Ok(())
 }
@@ -157,7 +169,10 @@ fn parse_entries(
         if value_inum != 0 {
             return Err(Error::UnsupportedFeature);
         }
-        if name_len == 0 || name_len > 255 {
+        if name_len > 255 {
+            return Err(Error::Corrupted);
+        }
+        if is_acl_index(index) != (name_len == 0) {
             return Err(Error::Corrupted);
         }
         let size = entry_size(name_len)?;
@@ -226,9 +241,9 @@ fn serialize_ibody(records: &[XattrRecord], raw: &mut [u8], start: usize) -> Res
             offsets.push(0);
             continue;
         }
-        let end = cursor
-            .checked_sub(record.value.len())
-            .ok_or(Error::Corrupted)?;
+        let Some(end) = cursor.checked_sub(record.value.len()) else {
+            return Ok(false);
+        };
         cursor = end & !3;
         if cursor < entries_bytes {
             return Ok(false);
@@ -325,9 +340,9 @@ fn serialize_block(records: &[XattrRecord], block: &mut [u8]) -> Result<(), Erro
             offsets.push(0);
             continue;
         }
-        let end = cursor
-            .checked_sub(record.value.len())
-            .ok_or(Error::Corrupted)?;
+        let Some(end) = cursor.checked_sub(record.value.len()) else {
+            return Err(Error::NoMemory);
+        };
         cursor = end & !3;
         if cursor < entries_end {
             return Err(Error::NoMemory);

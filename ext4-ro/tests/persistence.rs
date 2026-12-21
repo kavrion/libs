@@ -361,6 +361,83 @@ fn htree_directories_are_converted_safely_for_mutations() {
 }
 
 #[test]
+fn acl_xattrs_use_empty_entry_names_and_external_block() {
+    if Command::new("mkfs.ext4").arg("-V").output().is_err() {
+        return;
+    }
+    let path = temp_image("acl-xattr");
+    mkfs(&path, &[], None);
+    // Access and default ACLs for a directory with named group entries: each
+    // value is 52 bytes, so both together overflow the inode body and force an
+    // external xattr block. POSIX ACL records use ext4 indices 2/3 with an
+    // empty entry name.
+    let acl: Vec<u8> = [
+        (0x0002u32, 0u16, 0u16, 0xffff_ffffu32),
+        (0x0002, 1, 7, 0xffff_ffff),
+        (0x0002, 4, 5, 0xffff_ffff),
+        (0x0002, 8, 5, 998),
+        (0x0002, 8, 5, 999),
+        (0x0002, 0x10, 5, 0xffff_ffff),
+        (0x0002, 0x20, 5, 0xffff_ffff),
+    ]
+    .into_iter()
+    .flat_map(|(_, tag, perm, id)| {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&tag.to_le_bytes());
+        entry.extend_from_slice(&perm.to_le_bytes());
+        entry.extend_from_slice(&id.to_le_bytes());
+        entry
+    })
+    .collect();
+    {
+        let mut fs = Ext4::mount(FileDevice::open(&path, 512)).unwrap();
+        let dir = fs.mkdir("/acl", &options(0o755, 0, 0, 100)).unwrap();
+        fs.set_xattr(dir.ino, "system.posix_acl_access", &acl, 0)
+            .unwrap();
+        assert_eq!(
+            fs.get_xattr(dir.ino, "system.posix_acl_access").unwrap(),
+            Some(acl.clone())
+        );
+        fs.set_xattr(dir.ino, "system.posix_acl_default", &acl, 0)
+            .unwrap();
+        let mut names = fs.list_xattrs(dir.ino).unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                String::from("system.posix_acl_access"),
+                String::from("system.posix_acl_default"),
+            ]
+        );
+        assert_eq!(
+            fs.get_xattr(dir.ino, "system.posix_acl_default").unwrap(),
+            Some(acl.clone())
+        );
+        assert_ne!(fs.inode(dir.ino).unwrap().file_acl, 0);
+        fs.remove_xattr(dir.ino, "system.posix_acl_default")
+            .unwrap();
+        assert_eq!(
+            fs.get_xattr(dir.ino, "system.posix_acl_access").unwrap(),
+            Some(acl.clone())
+        );
+    }
+    {
+        let mut fs = Ext4::mount(FileDevice::open(&path, 512)).unwrap();
+        let dir = fs.lookup(EXT4_ROOT_INO, "acl").unwrap();
+        assert_eq!(
+            fs.get_xattr(dir.ino, "system.posix_acl_access").unwrap(),
+            Some(acl)
+        );
+        assert_eq!(
+            fs.get_xattr(dir.ino, "system.posix_acl_default").unwrap(),
+            None
+        );
+    }
+    check_clean(&path);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
 fn reads_xattrs_written_by_debugfs() {
     if Command::new("mkfs.ext4").arg("-V").output().is_err()
         || Command::new("debugfs").arg("-V").output().is_err()
