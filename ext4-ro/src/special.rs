@@ -21,6 +21,33 @@ impl<D: WritableBlockDevice> Ext4<D> {
         dev: u32,
         options: &CreateOptions,
     ) -> Result<Inode, WriteError> {
+        self.mknod_at_inner(parent_ino, name, file_type, dev, options, true)
+    }
+
+    /// Create a special inode at a name the caller already verified is absent.
+    ///
+    /// The caller must hold a cache or lock that excludes another creation of
+    /// `name`; duplicate directory entries otherwise corrupt the directory.
+    pub fn mknod_at_assuming_absent(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        file_type: FileType,
+        dev: u32,
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
+        self.mknod_at_inner(parent_ino, name, file_type, dev, options, false)
+    }
+
+    fn mknod_at_inner(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        file_type: FileType,
+        dev: u32,
+        options: &CreateOptions,
+        check_absent: bool,
+    ) -> Result<Inode, WriteError> {
         self.ensure_write_supported()?;
         Self::validate_child_name(name)?;
         let parent = self.parent_for_mutation(parent_ino)?;
@@ -34,7 +61,9 @@ impl<D: WritableBlockDevice> Ext4<D> {
             FileType::Symlink => return Err(Error::NotASymlink.into()),
             FileType::Unknown => return Err(Error::InvalidInode.into()),
         };
-        self.ensure_absent_in(&parent, name.as_bytes())?;
+        if check_absent {
+            self.ensure_absent_in(&parent, name.as_bytes())?;
+        }
         let ino = self.allocate_inode()?;
         let mut block = [0u8; 60];
         if matches!(file_type, FileType::Character | FileType::Block) {

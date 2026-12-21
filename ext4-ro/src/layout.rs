@@ -78,9 +78,19 @@ impl<D: WritableBlockDevice> Ext4<D> {
     /// are written as zeroes before being returned.
     pub(crate) fn allocate_data_runs(
         &mut self,
+        logical: u32,
+        total: u32,
+        zero: bool,
+    ) -> Result<Vec<ExtentRun>, WriteError> {
+        self.allocate_data_runs_hinted(logical, total, zero, None)
+    }
+
+    pub(crate) fn allocate_data_runs_hinted(
+        &mut self,
         mut logical: u32,
         total: u32,
         zero: bool,
+        mut hint: Option<u64>,
     ) -> Result<Vec<ExtentRun>, WriteError> {
         if total == 0 {
             return Ok(Vec::new());
@@ -98,7 +108,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             if remaining == 0 {
                 return Ok(runs);
             }
-            match self.allocate_blocks(request) {
+            match self.allocate_blocks_near(hint, request) {
                 Ok(first) => {
                     if zero {
                         if let Err(error) = self.zero_blocks(first, request) {
@@ -112,6 +122,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
                         physical: first,
                         len: request as u16,
                     });
+                    hint = first.checked_add(u64::from(request));
                     logical = logical
                         .checked_add(request)
                         .ok_or(WriteError::FileTooLarge)?;

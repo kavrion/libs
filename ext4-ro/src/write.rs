@@ -275,7 +275,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
     ) -> Result<Inode, WriteError> {
         self.ensure_write_supported()?;
         let (parent, name) = self.write_parent(path)?;
-        self.create_file_in(&parent, &name, options, data)
+        self.create_file_in(&parent, &name, options, data, true)
     }
 
     /// Create an empty regular file inside an existing directory identified by
@@ -300,7 +300,25 @@ impl<D: WritableBlockDevice> Ext4<D> {
         self.ensure_write_supported()?;
         Self::validate_child_name(name)?;
         let parent = self.parent_for_mutation(parent_ino)?;
-        self.create_file_in(&parent, name.as_bytes(), options, data)
+        self.create_file_in(&parent, name.as_bytes(), options, data, true)
+    }
+
+    /// Create an empty regular file at a name the caller already verified is
+    /// absent.
+    ///
+    /// This skips the directory duplicate scan used by [`Self::create_file_at`].
+    /// The caller must hold a cache or lock that excludes another creation of
+    /// `name`; otherwise duplicate directory entries can be produced.
+    pub fn create_file_at_assuming_absent(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let parent = self.parent_for_mutation(parent_ino)?;
+        self.create_file_in(&parent, name.as_bytes(), options, &[], false)
     }
 
     fn create_file_in(
@@ -309,8 +327,11 @@ impl<D: WritableBlockDevice> Ext4<D> {
         name: &[u8],
         options: &CreateOptions,
         data: &[u8],
+        check_absent: bool,
     ) -> Result<Inode, WriteError> {
-        self.ensure_absent_in(parent, name)?;
+        if check_absent {
+            self.ensure_absent_in(parent, name)?;
+        }
         let ino = self.allocate_inode()?;
         let inode = match self.build_new_file(ino, options, data) {
             Ok(inode) => inode,
@@ -413,7 +434,10 @@ impl<D: WritableBlockDevice> Ext4<D> {
         }
         let blocks = parent.size / u64::from(self.block_size);
         let mut block = zeroed_vec(block_size)?;
-        for index in 0..blocks {
+        // Append-heavy package extraction keeps the free slack in the last
+        // directory block. Scanning backwards turns the common case into one
+        // block read instead of walking the whole (possibly huge) directory.
+        for index in (0..blocks).rev() {
             let physical = inode::map_block(self, parent, index)?.ok_or(Error::Corrupted)?;
             self.read_fs_block(physical, &mut block)?;
             if dir::insert_entry(&mut block, name, ino, file_type)? {

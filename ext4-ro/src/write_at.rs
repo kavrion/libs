@@ -101,6 +101,15 @@ impl<D: WritableBlockDevice> Ext4<D> {
         // Allocate the missing logical blocks in the touched range, grouping
         // adjacent holes into a single allocator request.
         let mut new_runs: Vec<ExtentRun> = Vec::new();
+        let mut hint = if offset >= old_size {
+            layout.runs.last().and_then(|last| {
+                (last.logical_end() == Some(first_logical))
+                    .then(|| last.physical.checked_add(u64::from(last.count())))
+                    .flatten()
+            })
+        } else {
+            None
+        };
         let mut logical = first_logical;
         while logical <= last_logical {
             if physical_of(&layout.runs, logical).is_some() {
@@ -113,8 +122,13 @@ impl<D: WritableBlockDevice> Ext4<D> {
             }
             let count = u32::try_from(logical - start).map_err(|_| WriteError::FileTooLarge)?;
             let start_u32 = u32::try_from(start).map_err(|_| WriteError::FileTooLarge)?;
-            match self.allocate_data_runs(start_u32, count, false) {
-                Ok(runs) => new_runs.extend(runs),
+            match self.allocate_data_runs_hinted(start_u32, count, false, hint) {
+                Ok(runs) => {
+                    if let Some(last) = runs.last() {
+                        hint = last.physical.checked_add(u64::from(last.count()));
+                    }
+                    new_runs.extend(runs);
+                }
                 Err(error) => {
                     self.free_runs_quiet(&new_runs);
                     return Err(error);

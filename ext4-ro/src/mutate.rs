@@ -30,7 +30,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
     pub fn mkdir(&mut self, path: &str, options: &CreateOptions) -> Result<Inode, WriteError> {
         self.ensure_write_supported()?;
         let (parent, name) = self.write_parent(path)?;
-        self.mkdir_in(&parent, &name, options)
+        self.mkdir_in(&parent, &name, options, true)
     }
 
     /// Create a directory inside a parent identified by inode number.
@@ -43,7 +43,23 @@ impl<D: WritableBlockDevice> Ext4<D> {
         self.ensure_write_supported()?;
         Self::validate_child_name(name)?;
         let parent = self.parent_for_mutation(parent_ino)?;
-        self.mkdir_in(&parent, name.as_bytes(), options)
+        self.mkdir_in(&parent, name.as_bytes(), options, true)
+    }
+
+    /// Create a directory at a name the caller already verified is absent.
+    ///
+    /// The caller must hold a cache or lock that excludes another creation of
+    /// `name`; duplicate directory entries otherwise corrupt the directory.
+    pub fn mkdir_at_assuming_absent(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let parent = self.parent_for_mutation(parent_ino)?;
+        self.mkdir_in(&parent, name.as_bytes(), options, false)
     }
 
     fn mkdir_in(
@@ -51,8 +67,11 @@ impl<D: WritableBlockDevice> Ext4<D> {
         parent: &Inode,
         name: &[u8],
         options: &CreateOptions,
+        check_absent: bool,
     ) -> Result<Inode, WriteError> {
-        self.ensure_absent_in(parent, name)?;
+        if check_absent {
+            self.ensure_absent_in(parent, name)?;
+        }
         let ino = self.allocate_inode()?;
         let block_size = self.block_size as usize;
         let data_block = match self.allocate_block() {
@@ -178,7 +197,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
     ) -> Result<Inode, WriteError> {
         self.ensure_write_supported()?;
         let (parent, name) = self.write_parent(path)?;
-        self.symlink_in(&parent, &name, target, options)
+        self.symlink_in(&parent, &name, target, options, true)
     }
 
     /// Create a symbolic link inside a parent identified by inode number.
@@ -192,7 +211,24 @@ impl<D: WritableBlockDevice> Ext4<D> {
         self.ensure_write_supported()?;
         Self::validate_child_name(name)?;
         let parent = self.parent_for_mutation(parent_ino)?;
-        self.symlink_in(&parent, name.as_bytes(), target, options)
+        self.symlink_in(&parent, name.as_bytes(), target, options, true)
+    }
+
+    /// Create a symbolic link at a name the caller already verified is absent.
+    ///
+    /// The caller must hold a cache or lock that excludes another creation of
+    /// `name`; duplicate directory entries otherwise corrupt the directory.
+    pub fn symlink_at_assuming_absent(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        target: &str,
+        options: &CreateOptions,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let parent = self.parent_for_mutation(parent_ino)?;
+        self.symlink_in(&parent, name.as_bytes(), target, options, false)
     }
 
     fn symlink_in(
@@ -201,12 +237,15 @@ impl<D: WritableBlockDevice> Ext4<D> {
         name: &[u8],
         target: &str,
         options: &CreateOptions,
+        check_absent: bool,
     ) -> Result<Inode, WriteError> {
         if target.is_empty() || target.len() > MAX_SYMLINK_TARGET || target.as_bytes().contains(&0)
         {
             return Err(Error::InvalidArgument.into());
         }
-        self.ensure_absent_in(parent, name)?;
+        if check_absent {
+            self.ensure_absent_in(parent, name)?;
+        }
         let ino = self.allocate_inode()?;
         let inode = match self.build_new_symlink(ino, options, target.as_bytes()) {
             Ok(inode) => inode,
@@ -328,7 +367,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
         self.ensure_write_supported()?;
         let source = self.resolve_path(existing, false)?;
         let (parent, name) = self.write_parent(new_path)?;
-        self.hardlink_in(&source, &parent, &name, time)
+        self.hardlink_in(&source, &parent, &name, time, true)
     }
 
     /// Create a hard link by source inode number and destination parent inode.
@@ -343,7 +382,25 @@ impl<D: WritableBlockDevice> Ext4<D> {
         Self::validate_child_name(name)?;
         let source = self.inode(source_ino)?;
         let parent = self.parent_for_mutation(new_parent_ino)?;
-        self.hardlink_in(&source, &parent, name.as_bytes(), time)
+        self.hardlink_in(&source, &parent, name.as_bytes(), time, true)
+    }
+
+    /// Create a hard link at a name the caller already verified is absent.
+    ///
+    /// The caller must hold a cache or lock that excludes another creation of
+    /// `name`; duplicate directory entries otherwise corrupt the directory.
+    pub fn hardlink_at_assuming_absent(
+        &mut self,
+        source_ino: u32,
+        new_parent_ino: u32,
+        name: &str,
+        time: u32,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(name)?;
+        let source = self.inode(source_ino)?;
+        let parent = self.parent_for_mutation(new_parent_ino)?;
+        self.hardlink_in(&source, &parent, name.as_bytes(), time, false)
     }
 
     fn hardlink_in(
@@ -352,6 +409,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
         parent: &Inode,
         name: &[u8],
         time: u32,
+        check_absent: bool,
     ) -> Result<Inode, WriteError> {
         if source.is_dir() {
             return Err(WriteError::IsADirectory);
@@ -359,7 +417,9 @@ impl<D: WritableBlockDevice> Ext4<D> {
         if source.links_count >= EXT4_LINK_MAX {
             return Err(WriteError::TooManyLinks);
         }
-        self.ensure_absent_in(parent, name)?;
+        if check_absent {
+            self.ensure_absent_in(parent, name)?;
+        }
         let file_type = self.dir_type_of(source)?;
         let updated = self.adjust_inode_links(source.ino, 1, time)?;
         if let Err(error) = self.insert_dir_entry(parent, name, source.ino, file_type, time) {
