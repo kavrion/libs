@@ -26,14 +26,48 @@ impl<D: WritableBlockDevice> Ext4<D> {
         self.ensure_write_supported()?;
         let (old_parent, old_name) = self.write_parent(old_path)?;
         let (new_parent, new_name) = self.write_parent(new_path)?;
-        let source = self.lookup_in_parent(&old_parent, &old_name)?;
+        self.rename_in(&old_parent, &old_name, &new_parent, &new_name, time)
+    }
+
+    /// Rename one entry between parent directories identified by inode number.
+    pub fn rename_at(
+        &mut self,
+        old_parent_ino: u32,
+        old_name: &str,
+        new_parent_ino: u32,
+        new_name: &str,
+        time: u32,
+    ) -> Result<Inode, WriteError> {
+        self.ensure_write_supported()?;
+        Self::validate_child_name(old_name)?;
+        Self::validate_child_name(new_name)?;
+        let old_parent = self.parent_for_mutation(old_parent_ino)?;
+        let new_parent = self.parent_for_mutation(new_parent_ino)?;
+        self.rename_in(
+            &old_parent,
+            old_name.as_bytes(),
+            &new_parent,
+            new_name.as_bytes(),
+            time,
+        )
+    }
+
+    fn rename_in(
+        &mut self,
+        old_parent: &Inode,
+        old_name: &[u8],
+        new_parent: &Inode,
+        new_name: &[u8],
+        time: u32,
+    ) -> Result<Inode, WriteError> {
+        let mut source = self.lookup_in_parent(old_parent, old_name)?;
         if source.ino == EXT4_ROOT_INO {
             return Err(WriteError::InvalidRename);
         }
         if source.is_dir() && source.flags & crate::INDEX_FL != 0 {
-            return Err(Error::UnsupportedFeature.into());
+            self.make_linear_directory(&mut source)?;
         }
-        let target = match self.lookup_in_parent(&new_parent, &new_name) {
+        let target = match self.lookup_in_parent(new_parent, new_name) {
             Ok(inode) => Some(inode),
             Err(WriteError::Filesystem(Error::NotFound)) => None,
             Err(error) => return Err(error),
@@ -49,13 +83,8 @@ impl<D: WritableBlockDevice> Ext4<D> {
                     WriteError::IsADirectory
                 });
             }
-            if source.is_dir() {
-                if target.flags & crate::INDEX_FL != 0 {
-                    return Err(Error::UnsupportedFeature.into());
-                }
-                if !self.dir_is_empty(target)? {
-                    return Err(WriteError::NotEmpty);
-                }
+            if source.is_dir() && !self.dir_is_empty(target)? {
+                return Err(WriteError::NotEmpty);
             }
         }
         if source.is_dir() && self.is_same_or_descendant(source.ino, new_parent.ino)? {
@@ -74,18 +103,17 @@ impl<D: WritableBlockDevice> Ext4<D> {
         // an existing name is a single in-block patch, so the target inode is
         // never unlinked before the new mapping is visible.
         if target.is_some() {
-            self.set_dir_entry(&new_parent, &new_name, source.ino, source_type, time)?;
+            self.set_dir_entry(new_parent, new_name, source.ino, source_type, time)?;
         } else {
-            self.insert_dir_entry(&new_parent, &new_name, source.ino, source_type, time)?;
+            self.insert_dir_entry(new_parent, new_name, source.ino, source_type, time)?;
         }
-        if let Err(error) = self.remove_dir_entry(&old_parent, &old_name, time) {
+        if let Err(error) = self.remove_dir_entry(old_parent, old_name, time) {
             if let Some(target) = &target {
                 if let Ok(target_type) = self.dir_type_of(target) {
-                    let _ =
-                        self.set_dir_entry(&new_parent, &new_name, target.ino, target_type, time);
+                    let _ = self.set_dir_entry(new_parent, new_name, target.ino, target_type, time);
                 }
             } else {
-                let _ = self.remove_dir_entry(&new_parent, &new_name, time);
+                let _ = self.remove_dir_entry(new_parent, new_name, time);
             }
             return Err(error);
         }

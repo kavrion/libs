@@ -35,6 +35,29 @@ pub(crate) fn group_block_count(superblock: &crate::Superblock, group: u32) -> R
     u32::try_from(count).map_err(|_| Error::Corrupted)
 }
 
+impl<D: crate::BlockDevice> Ext4<D> {
+    /// Read the raw inode table bytes for `ino`.
+    pub(crate) fn read_inode_raw(&mut self, ino: u32) -> Result<alloc::vec::Vec<u8>, Error> {
+        let (block, within) = self.inode_table_location(ino)?;
+        let inode_size = self.superblock.inode_size() as usize;
+        if let Some((cached, buffer)) = self.inode_block.as_ref()
+            && *cached == block
+            && let Some(slice) = buffer.get(within..within + inode_size)
+        {
+            let mut raw = device::zeroed_vec(inode_size)?;
+            raw.copy_from_slice(slice);
+            return Ok(raw);
+        }
+        let offset = block
+            .checked_mul(u64::from(self.block_size))
+            .and_then(|base| base.checked_add(within as u64))
+            .ok_or(Error::OutOfBounds)?;
+        let mut raw = device::zeroed_vec(inode_size)?;
+        device::read_range(&mut self.device, offset, &mut raw)?;
+        Ok(raw)
+    }
+}
+
 impl<D: WritableBlockDevice> Ext4<D> {
     fn group_desc_offset(&self, group: u32) -> Result<u64, Error> {
         if group >= self.group_count {
@@ -121,49 +144,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
 
     /// Locate an inode table slot as `(block, offset-within-block)`.
     pub(crate) fn inode_location(&self, ino: u32) -> Result<(u64, usize), Error> {
-        if ino == 0 || ino > self.superblock.inodes_count {
-            return Err(Error::InvalidInode);
-        }
-        let per_group = self.superblock.inodes_per_group;
-        if per_group == 0 {
-            return Err(Error::InvalidSuperblock);
-        }
-        let group = (ino - 1) / per_group;
-        let index = (ino - 1) % per_group;
-        let desc = self.groups.get(group as usize).ok_or(Error::InvalidInode)?;
-        let inode_size = u64::from(self.superblock.inode_size());
-        let byte = u64::from(index)
-            .checked_mul(inode_size)
-            .ok_or(Error::OutOfBounds)?;
-        let block = desc
-            .inode_table
-            .checked_add(byte / u64::from(self.block_size))
-            .ok_or(Error::OutOfBounds)?;
-        let within =
-            usize::try_from(byte % u64::from(self.block_size)).map_err(|_| Error::OutOfBounds)?;
-        let end = within
-            .checked_add(usize::try_from(inode_size).map_err(|_| Error::InvalidInode)?)
-            .ok_or(Error::Corrupted)?;
-        if end > self.block_size as usize {
-            return Err(Error::Corrupted);
-        }
-        if block >= self.superblock.blocks_count() {
-            return Err(Error::OutOfBounds);
-        }
-        Ok((block, within))
-    }
-
-    /// Read the raw inode table bytes for `ino`.
-    pub(crate) fn read_inode_raw(&mut self, ino: u32) -> Result<alloc::vec::Vec<u8>, Error> {
-        let (block, within) = self.inode_location(ino)?;
-        let inode_size = self.superblock.inode_size() as usize;
-        let offset = block
-            .checked_mul(u64::from(self.block_size))
-            .and_then(|base| base.checked_add(within as u64))
-            .ok_or(Error::OutOfBounds)?;
-        let mut raw = device::zeroed_vec(inode_size)?;
-        device::read_range(&mut self.device, offset, &mut raw)?;
-        Ok(raw)
+        self.inode_table_location(ino)
     }
 
     /// Encode checksum fields and write raw inode bytes to the inode table.
@@ -178,7 +159,14 @@ impl<D: WritableBlockDevice> Ext4<D> {
             .checked_mul(u64::from(self.block_size))
             .and_then(|base| base.checked_add(within as u64))
             .ok_or(Error::OutOfBounds)?;
-        device::write_range(&mut self.device, offset, raw)
+        device::write_range(&mut self.device, offset, raw)?;
+        if let Some((cached, buffer)) = self.inode_block.as_mut()
+            && *cached == block
+            && let Some(slot) = buffer.get_mut(within..within + inode_size)
+        {
+            slot.copy_from_slice(raw);
+        }
+        Ok(())
     }
 
     /// Extra inode area to request for newly created inodes.
@@ -211,6 +199,10 @@ impl<D: WritableBlockDevice> Ext4<D> {
     }
 
     /// Read-modify-write an existing inode through a caller-supplied closure.
+    ///
+    /// When the closure leaves every field untouched (for example a second
+    /// timestamp update within the same second), the inode table write is
+    /// skipped.
     pub(crate) fn update_inode(
         &mut self,
         ino: u32,
@@ -218,10 +210,71 @@ impl<D: WritableBlockDevice> Ext4<D> {
     ) -> Result<Inode, Error> {
         let mut raw = self.read_inode_raw(ino)?;
         let mut inode = Inode::parse(ino, &raw)?;
+        let before = inode.clone();
         update(&mut inode)?;
+        if inode == before {
+            return Ok(inode);
+        }
         inode.encode(&mut raw)?;
         self.write_inode_raw(ino, &mut raw)?;
         Ok(inode)
+    }
+
+    /// Persist a permission/mode change and update `ctime`.
+    ///
+    /// Only the permission bits (`0o7777`) are replaced; the on-disk file type
+    /// bits are preserved.
+    pub fn set_inode_mode(&mut self, ino: u32, mode: u16, time: u32) -> Result<Inode, Error> {
+        let updated = self.update_inode(ino, |inode| {
+            let kind = inode.mode & 0xF000;
+            inode.mode = kind | (mode & 0o7777);
+            inode.ctime = time;
+            Ok(())
+        })?;
+        self.flush()?;
+        Ok(updated)
+    }
+
+    /// Persist owner and group IDs and update `ctime`.
+    pub fn set_inode_owner(
+        &mut self,
+        ino: u32,
+        uid: u32,
+        gid: u32,
+        time: u32,
+    ) -> Result<Inode, Error> {
+        let updated = self.update_inode(ino, |inode| {
+            inode.uid = uid;
+            inode.gid = gid;
+            inode.ctime = time;
+            Ok(())
+        })?;
+        self.flush()?;
+        Ok(updated)
+    }
+
+    /// Persist access and modification times and update `ctime`.
+    ///
+    /// `None` keeps the corresponding timestamp unchanged (`UTIME_OMIT`).
+    pub fn set_inode_times(
+        &mut self,
+        ino: u32,
+        atime: Option<u32>,
+        mtime: Option<u32>,
+        time: u32,
+    ) -> Result<Inode, Error> {
+        let updated = self.update_inode(ino, |inode| {
+            if let Some(atime) = atime {
+                inode.atime = atime;
+            }
+            if let Some(mtime) = mtime {
+                inode.mtime = mtime;
+            }
+            inode.ctime = time;
+            Ok(())
+        })?;
+        self.flush()?;
+        Ok(updated)
     }
 
     /// Apply a signed link-count delta, rejecting under/overflow.

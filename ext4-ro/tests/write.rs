@@ -325,7 +325,7 @@ fn writes_without_metadata_csum() {
 }
 
 #[test]
-fn rejects_indexed_directories_without_corruption() {
+fn converts_indexed_directories_to_linear_without_corruption() {
     let Some(fixture) = fixture() else {
         return;
     };
@@ -367,19 +367,18 @@ fn rejects_indexed_directories_without_corruption() {
         eprintln!("ext4-ro: e2fsck -D did not index the directory, skipping");
         return;
     }
-    assert_eq!(
-        filesystem
-            .create_file("/htree-new.bin", &options())
-            .unwrap_err(),
-        WriteError::Filesystem(Error::UnsupportedFeature)
-    );
+    filesystem
+        .create_file("/htree-new.bin", &options())
+        .unwrap();
+    let converted = filesystem.stat("/").unwrap();
+    assert_eq!(converted.flags & ext4_ro::INDEX_FL, 0);
     let names: Vec<String> = filesystem
         .readdir("/")
         .unwrap()
         .into_iter()
         .map(|entry| String::from_utf8_lossy(&entry.name).into_owned())
         .collect();
-    assert!(!names.contains(&"htree-new.bin".to_string()));
+    assert!(names.contains(&"htree-new.bin".to_string()));
     filesystem.flush().unwrap();
     drop(filesystem);
     check_image(image);

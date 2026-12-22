@@ -19,10 +19,21 @@ Incluido:
 - `truncate`/`set_len` a cualquier tamano, con liberacion y zero-fill.
 - Crecimiento de directorios lineales y ficheros multi-extent con arbol de
   extents de un nivel (raiz -> hojas).
+- `write_file_at`: escritura in-place por inodo/rango (solo bloques tocados,
+  asignacion de huecos/cola, `write_fs_blocks` por runs y reconstruccion del
+  mapa solo cuando cambian bloques o tamano).
+- API por inodo (`create_file_at`, `mkdir_at`, `symlink_at`, `hardlink_at`,
+  `unlink_at`, `rmdir_at`, `rename_at`, `readlink_ino`) para mutar sin
+  resolver rutas completas ni repetir la busqueda del padre.
+- Reutilizacion del ultimo bloque de tabla de inodos en `inode`/
+  `read_inode_raw` y omision de la escritura de inodo en `update_inode` si la
+  mutacion no cambia ningun campo.
 
-Excluido deliberadamente: journal/replay, htree, cuotas, xattrs/ACLs,
-ficheros especiales, `fallocate`, escritura en huecos sparse y consistencia
-ante caidas.
+Excluido deliberadamente: journal/replay y consistencia transaccional ante
+caidas, cuotas, `fallocate`, escritura en huecos sparse, xattrs en inodos
+compartidos (`EA_INODE`) y htree de profundidad mayor que cero. Los metadatos
+de inodo, xattrs/ACLs, nodos especiales (FIFO/char/block/socket) y la
+conversion segura de htree de profundidad 0 si estan soportados.
 
 ## Representacion interna
 
@@ -111,16 +122,76 @@ aviso de `low dtime` de `e2fsck`.
 - Reapertura solo-lectura y `e2fsck -fn` tras cada escenario, ademas de
   comprobaciones de contadores libres.
 
-## Lo que falta para el VFS del kernel
+La suite completa de `ext4-ro` suma 112 tests (77 unitarios de `src/tests/` y
+35 de integracion en `tests/`, incluido `tests/at_api.rs` para las operaciones
+por inodo).
 
-1. Un `WritableBlockDevice` sobre virtio-blk (flush/barrier real, cola de
-   escritura y errores propagados).
-2. Un nodo VFS que guarde `(ino, generacion)` y traduzca `open/read/write/
-   create/unlink/rename/mkdir/rmdir/truncate` a esta API con credenciales y
-   tiempos del kernel.
-3. Cola de escritura diferida o `flush` explicito en `sync`; sin journal no hay
-   recovery, asi que el VFS debe montar solo imagenes limpias y documentar la
-   politica de apagado.
-4. Verificacion de checksums al montar (hoy se calculan al escribir pero no se
-   validan al leer) y, mas adelante, journal/replay o `fsck` offline.
-5. Soporte htree si se quieren directorios muy grandes sin rechazar mutaciones.
+## Persistencia de metadatos, xattrs, nodos especiales y htree
+
+- **Metadatos de inodo**: `set_inode_mode`, `set_inode_owner` y
+  `set_inode_times` codifican `mode`/`uid`/`gid`/`atime`/`mtime`/`ctime` en la
+  tabla de inodos con su checksum y ejecutan `flush()`. `set_inode_mode`
+  conserva los bits de tipo on-disk y aplica `mode & 0o7777`; `uid`/`gid`
+  usan los campos bajos y altos de 16 bits. `nlink`, `size` e `i_blocks` se
+  mantienen en las operaciones existentes.
+- **Xattrs persistentes**: `get_xattr`, `set_xattr` (flags `XATTR_CREATE` /
+  `XATTR_REPLACE`), `list_xattrs` y `remove_xattr` guardan los atributos en el
+  area ibody del inodo (`i_extra_isize`) o en un bloque externo
+  (`i_file_acl`). Los bloques externos llevan `h_magic`, `h_refcount`,
+  `h_checksum` (CRC32c sobre numero de bloque + bloque) y `e_hash` por entrada.
+  Los prefijos `user.`, `trusted.`, `security.` y los ACL
+  `system.posix_acl_access`/`system.posix_acl_default` se mapean a los indices
+  ext4 (1, 4, 6, 2 y 3). Los bloques compartidos (`h_refcount > 1`) se copian
+  en lugar de modificarse; al vaciarse un inodo se liberan los bloques
+  externos. `security.capability` se persiste como cualquier otro xattr.
+- **Nodos especiales**: `mknod_at`/`mknod` crean inodos FIFO, char, block,
+  socket o regulares vacios; char/block guardan `new_encode_dev` en
+  `i_block[0]` e `Inode::device_number()`/`encode_device()`/`decode_device()`
+  lo interpretan. `unlink`/`rename` tratan estos inodos como sin datos (no
+  liberan el numero de dispositivo como si fuera un bloque).
+- **Htree**: `make_linear_directory` acepta directorios `INDEX_FL` de
+  profundidad 0, reconstruye el bloque raiz con `.`/`..` y el tail de
+  `metadata_csum`, limpia `INDEX_FL` y continua con el camino lineal. Los
+  htree con `indirect_levels > 0` se rechazan con `UnsupportedFeature` sin
+  tocar la imagen. Las mutaciones de directorios htree de profundidad 0
+  (create/unlink/rmdir/rename) funcionan y pasan `e2fsck -fn`.
+- **Flush y estados sucios**: todas las mutaciones terminan con `flush()`, que
+  ejecuta `WritableBlockDevice::barrier()`; el adaptador del kernel lo conecta
+  con `VIRTIO_BLK_T_FLUSH` (legacy y moderno). Las imagenes con
+  `INCOMPAT_RECOVER`, `STATE_ERROR` o sin `STATE_VALID` se rechazan al montar
+  con `NeedsRecovery`/`NotClean` (`EIO` en el kernel); no se reproduce el
+  journal. La consistencia ante caidas se limita al orden de escritura de las
+  operaciones (datos antes que inodo/entrada) y al barrier final por mutacion.
+
+Tests nuevos en `tests/persistence.rs`: persistencia de metadatos tras
+remontar, xattrs en ibody y bloque externo (incluida lectura de atributos
+creados con `debugfs`), nodos de dispositivo con `e2fsck -fn`, y conversion de
+directorios htree reales creados con `e2fsck -fyD`.
+
+## Integracion actual en kernel-fs y pendientes
+
+`kernel-fs/src/ext4_fs.rs` ya conecta esta API con el VFS: `Ext4Device`
+implementa `WritableBlockDevice` sobre virtio-blk (con flush/barrier), el
+adaptador monta la raiz, traduce `lookup`/`readdir`/`read`/`write`/`create`/
+`mkdir`/`unlink`/`rmdir`/`symlink`/`hard_link`/`rename`/`truncate`/`mknod` y
+los cuatro metodos de xattrs, y mantiene caches por montaje (bloques, inodos
+con `Weak<InodeSlot>` y directorios `dir_cache.rs`). Los metadatos mutados se
+persisten en disco mediante las nuevas primitivas de `ext4-ro`; `fsync`/`sync`
+llaman a `Inode::sync()` y alcanzan el barrier del dispositivo.
+`readdir_inode(ino)` permite listar un directorio ya resuelto sin repetir el
+path walk y lo usa el adaptador para poblar la cache de directorios;
+`for_each_entry_in(ino, visit)` recorre el directorio en streaming por bloques
+con nombre prestado y es la base del snapshot cacheado de `readdir_cached`.
+
+Pendientes de la libreria y de su integracion:
+
+1. Verificacion de checksums al montar (hoy se calculan al escribir pero no se
+   validan al leer) y journal/replay (hoy se rechazan imagenes que lo
+   necesitan; `e2fsck -fn` queda como verificacion offline).
+2. ~~Soporte htree.~~ Resuelto para profundidad 0 con conversion lineal segura;
+   los arboles de profundidad mayor se rechazan.
+3. ~~Persistencia en disco de `mode`/`owner`/tiempos.~~ Resuelto con
+   `set_inode_mode`/`set_inode_owner`/`set_inode_times` y `set_xattr`; los
+   nanosegundos de ext4 (`*_extra`) no se persisten.
+4. ~~Primitiva de escritura por bloques que evite la reescritura completa de cada
+   write offset.~~ Resuelto con `Ext4::write_file_at` y `write_fs_blocks`.

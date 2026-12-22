@@ -1,7 +1,7 @@
 # ext4-ro
 
-Lector ext4 para el kernel de X Linux con **soporte de escritura acotado
-(fase 2)**. Vive en `/libs` y es miembro del workspace raíz
+Lector ext4 para el kernel Kavrion con **soporte de escritura acotado
+(fase 2)**. Vive en `libs/` y es miembro del workspace raíz
 (`members = [..., "libs/ext4-ro"]`) para compilar y testear junto al kernel; no
 depende del kernel, de `kernel-core` ni de hardware, y no usa crates externos.
 
@@ -12,8 +12,10 @@ depende del kernel, de `kernel-core` ni de hardware, y no usa crates externos.
   `WritableBlockDevice`.
 - Tests de host con `std`, incluida la creación de imágenes reales con
   `mkfs.ext4` y la verificacion con `e2fsck -fn`.
-- Sin journal: no se replica ni se escriben transacciones. No hay garantia de
-  consistencia ante caidas (ver `docs/phase2.md`).
+- Sin journal: no se replica ni se escriben transacciones. Las imagenes con
+  `INCOMPAT_RECOVER` o estado sucio/error se rechazan al montar; las
+  mutaciones ordenan datos antes que metadatos y terminan con `barrier()`
+  (ver `docs/phase2.md`).
 
 ## Uso
 
@@ -26,6 +28,7 @@ let mut fs = Ext4::mount(device)?;
 let inode = fs.stat("/etc/os-release")?;
 let data = fs.read_file("/etc/os-release")?;
 let entries = fs.readdir("/")?;
+let root_entries = fs.readdir_inode(2)?;
 ```
 
 Escritura: el dispositivo debe implementar `WritableBlockDevice`
@@ -73,24 +76,42 @@ fs.write_file_data(empty.ino, b"hola\n", options.time)?;
 | `Ext4::lookup(dir_ino, name)` | Busqueda de un componente |
 | `Ext4::stat(path)` / `lstat(path)` | Metadatos siguiendo o no el ultimo symlink |
 | `Ext4::readdir(path)` | Entradas con nombre y `FileType` |
+| `Ext4::readdir_inode(ino)` | Lista un directorio por numero de inodo sin recorrer la ruta; `readdir(path)` delega en el |
+| `Ext4::for_each_entry_in(ino, visit)` | Recorre un directorio en streaming por bloques con nombre prestado `&[u8]`, sin asignar un `Vec<u8>` por entrada; `visit(inode, file_type, name)` |
 | `Ext4::readlink(path)` | Destino de un symlink |
 | `Ext4::read_file(path)` / `read_file_into(path, buf)` | Archivo completo |
 | `Ext4::read_at(inode, offset, buf)` | Lectura por bloques |
 | `CreateOptions` | `mode`, `uid`, `gid` y `time` para inodos nuevos |
 | `Ext4::create_file(path, options)` | Crea un fichero regular vacio |
 | `Ext4::create_file_with_data(path, options, data)` | Crea y escribe datos iniciales (multi-extent) |
+| `Ext4::create_file_at(parent_ino, name, options)` | Crea un fichero vacio en un directorio por inodo, sin resolver ruta |
+| `Ext4::create_file_with_data_at(parent_ino, name, options, data)` | Igual con datos iniciales |
 | `Ext4::write_file_data(ino, data, time)` | Escribe en un fichero nuevo aun vacio |
+| `Ext4::write_file_at(ino, offset, data, time)` | Escribe in-place por rango (solo bloques tocados; asigna huecos/cola y reconstruye el mapa solo si hace falta) |
 | `Ext4::mkdir(path, options)` | Crea un directorio con `.` y `..`, actualiza enlaces del padre y `used_dirs` |
+| `Ext4::mkdir_at(parent_ino, name, options)` | Igual dentro de un directorio por inodo |
 | `Ext4::symlink(path, target, options)` | Symlink rapido (<=60 bytes) o lento con bloques |
+| `Ext4::symlink_at(parent_ino, name, target, options)` | Igual dentro de un directorio por inodo |
 | `Ext4::hardlink(existing, new_path, time)` | Enlace duro a un inodo no-directorio |
+| `Ext4::hardlink_at(source_ino, new_parent_ino, name, time)` | Igual por inodo origen y directorio destino |
 | `Ext4::unlink(path, time)` | Borra una entrada; libera inodo y bloques al llegar a 0 enlaces |
+| `Ext4::unlink_at(parent_ino, name, time)` | Igual dentro de un directorio por inodo |
 | `Ext4::rmdir(path, time)` | Borra un directorio vacio y actualiza el padre |
+| `Ext4::rmdir_at(parent_ino, name, time)` | Igual dentro de un directorio por inodo |
 | `Ext4::rename(old, new, time)` | Renombra en el mismo directorio o entre directorios; reemplaza destino |
+| `Ext4::rename_at(old_parent, old_name, new_parent, new_name, time)` | Igual entre directorios identificados por inodo |
+| `Ext4::readlink_ino(ino)` | Lee el destino de un symlink por inodo |
 | `Ext4::truncate(path, size, time)` | Cambia el tamano siguiendo el symlink final |
 | `Ext4::set_len(ino, size, time)` | Cambia el tamano por numero de inodo |
 | `Ext4::allocate_block()` / `allocate_blocks(count)` | Reserva bloques contiguos en un grupo |
 | `Ext4::free_block(block)` / `free_blocks(first, count)` | Libera un run reservado |
 | `Ext4::allocate_inode()` / `free_inode(ino)` | Reserva/libera el bit de inodo |
+| `Ext4::set_inode_mode(ino, mode, time)` | Persiste `mode`/`ctime` en la tabla de inodos |
+| `Ext4::set_inode_owner(ino, uid, gid, time)` | Persiste `uid`/`gid`/`ctime` |
+| `Ext4::set_inode_times(ino, atime, mtime, time)` | Persiste tiempos con `None` = `UTIME_OMIT` |
+| `Ext4::get_xattr` / `set_xattr` / `list_xattrs` / `remove_xattr` | Xattrs persistentes en ibody o bloque externo (`user.`/`trusted.`/`security.`/ACL) |
+| `Ext4::mknod_at` / `mknod` | Crea FIFO/char/block/socket/regular vacio; `i_block[0]` guarda el `dev_t` |
+| `Inode::device_number` / `encode_device` / `decode_device` | Numero de dispositivo ext4 en `i_block[0]` |
 | `Ext4::flush()` | Ejecuta `barrier()` en el dispositivo |
 | `Error` | Errores tipados del camino de lectura (`NotFound`, `Corrupted`, ...) |
 | `WriteError` | `Filesystem(Error)`, `NoSpace`, `AlreadyExists`, `FileTooLarge`, `NotEmpty`, `IsADirectory`, `TooManyLinks`, `InvalidRename` |
@@ -104,6 +125,16 @@ kernel no necesita cambios de compilacion.
 `i_links_count` y se libera al llegar a cero; si es un directorio debe estar
 vacio y se libera junto con su bloque. Renombrar un nombre sobre otro enlace
 duro del mismo inodo es un no-op correcto.
+
+Las variantes `*_at` reciben el inodo padre (y el inodo origen en
+`hardlink_at`) en lugar de una ruta: validan el nombre del hijo, evitan
+`resolve_path` y las busquedas repetidas del padre y mantienen los mismos
+errores tipados (`AlreadyExists`, `NotFound`, `IsADirectory`,
+`NotADirectory`, `NotEmpty`, `InvalidName`). `readlink_ino` evita resolver la
+ruta para leer un symlink. `Ext4::inode` reutiliza el ultimo bloque de tabla de
+inodos leido y `update_inode` omite la escritura cuando el cierre no cambia
+ningun campo (por ejemplo dos actualizaciones de timestamp en el mismo
+segundo).
 
 ## Modulos
 
@@ -122,8 +153,12 @@ duro del mismo inodo es un no-op correcto.
 | `src/metadata.rs` | Write-back de superbloque, GDT, bitmaps, inodos y `used_dirs` |
 | `src/layout.rs` | Runs multi-extent, arbol de un nivel, commits y liberacion |
 | `src/write.rs` | `CreateOptions`, creacion de ficheros y crecimiento de directorios |
+| `src/write_at.rs` | `write_file_at` in-place por inodo/rango y bloques parciales |
 | `src/mutate.rs` | `mkdir`, `symlink`, `hardlink`, `unlink`, `rmdir` |
 | `src/rename.rs` | `rename` con reemplazo, ciclos y enlaces de directorios |
+| `src/xattr.rs` | Xattrs ibody/bloque externo, checksums, `e_hash` y flags |
+| `src/special.rs` | Creacion de nodos especiales y regulares vacios |
+| `src/htree.rs` | Conversion segura de directorios `INDEX_FL` de profundidad 0 |
 | `src/truncate.rs` | `truncate`/`set_len` con liberacion y zero-fill |
 | `src/tests/` | Tests sinteticos (superbloque, grupo, inodo, extents, dir, bitmap, checksum) |
 | `tests/` | Tests de host contra imagenes `mkfs.ext4` |
@@ -140,8 +175,9 @@ Lectura:
 - Inodos con tamano de 64 bits, uid/gid altos, `i_blocks`, flags y `i_block`.
 - Extents con profundidad 0..5, huecos sparse y extents unwritten.
 - Mapa legacy: 12 directos, simple, doble y triple indirecto.
-- Directorios lineales (htree se recorre como bloques), `.` y `..`, `rec_len` y
-  `name_len` validados.
+- Directorios lineales y htree leídos como bloques (`.`, `..`, `rec_len` y
+  `name_len` validados); en mutaciones, los htree de profundidad 0 se convierten
+  a lineales y los de profundidad mayor se rechazan.
 - Rutas absolutas/relativas a root (inodo 2), `.`, `..`, symlinks rapidos y
   lentos, maximo 40 enlaces.
 
@@ -191,8 +227,10 @@ Rechazado con error tipado:
   `compression`, `journal_dev`.
 - Imagenes sucias o con `RECOVER` pendiente (no hay replay de journal).
 - Inodos eliminados, tipos desconocidos, inodos inline o cifrados.
-- Cualquier mutacion de directorios indexados (htree): no se mantiene el indice
-  y se devuelve `WriteError::Filesystem(Error::UnsupportedFeature)`.
+- Htree de profundidad mayor que 0 en mutaciones: no se mantiene el indice y se
+  devuelve `WriteError::Filesystem(Error::UnsupportedFeature)`; los de
+  profundidad 0 se convierten de forma segura a lineales. Tampoco se convierte
+  un directorio lineal a htree ni se admiten xattrs `EA_INODE`.
 - Extents unwritten, arboles de extents con profundidad > 1 y ficheros legacy
   con doble/triple indirecto en las operaciones que deben reescribir su mapa
   (`UnsupportedFeature`).
@@ -204,19 +242,27 @@ Rechazado con error tipado:
 ## Integracion en el kernel (F3)
 
 - `kernel-fs/src/block.rs` define `BlockDevice` (`Send + Sync`, 512 bytes por
-  bloque) y `kernel-fs/src/ext4_fs.rs` lo adapta a este crate como dispositivo
-  de solo lectura.
+  bloque) y `kernel-fs/src/ext4_fs.rs` lo adapta a este crate mediante
+  `Ext4Device` (lectura y `WritableBlockDevice` cuando el bloque lo soporta).
 - `kernel/src/virtio_blk.rs` implementa `VirtioBlockDevice`, que trocea las
-  lecturas en peticiones de <= 8 sectores (4 KiB) y valida rango/overflow.
-- `kernel/src/vfs.rs::mount_ext4` monta la raiz (`ino` 2) en `/mnt` con
-  `MountFlags::RDONLY`; `kernel/src/init.rs` lo intenta tras inicializar
-  virtio-blk.
-- El kernel actual no implementa `WritableBlockDevice`; la escritura fase 2 esta
-  disponible en la libreria y en los tests de host, pero no esta cableada al
-  VFS. Falta un adaptador escribible, registrar las operaciones en el VFS
-  (`VfsNode` por inodo) y una politica de sincronizacion/flush.
-- El smoke `kernel-tests/qemu/ext4-smoke.py` usa una imagen real creada con
-  `mkfs.ext4 -d` y verifica `ls /mnt` y `cat /mnt/hello.txt`.
+  peticiones en bloques de 4 KiB con búfer bulk opcional de hasta 1 MiB y
+  valida rango/overflow.
+- `kernel-fs/src/ext4_fs/inode.rs` mantiene el `MountContext` por montaje y
+  `lookup` consulta/llena `dir_cache.rs` usando `readdir_inode(ino)`;
+  `ext4_fs/inode_cache.rs` comparte `InodeSlot` con referencias `Weak` y
+  `ext4_fs/meta.rs` contiene helpers puros (merge de modo, tiempos, `dev_t` y
+  errores xattr) para persistir metadatos.
+- El VFS monta ext4 por fuente (`/dev/vda1` o `vda1`); el montaje de arranque
+  es `RDONLY` y el RW se pide explicitamente. La escritura fase 2 esta cableada
+  al VFS para datos, namespace, `truncate`, `mknod` (con `dev_t` persistido),
+  xattrs persistentes (incluidos `security.capability` y ACLs) y metadatos
+  mediante `set_inode_*`/`set_xattr`: `mode`/`owner`/tiempos sobreviven a
+  remontajes y los setters devuelven `EROFS` en montajes de solo lectura. Los
+  nanosegundos no se persisten (segundos).
+- Los smokes `kernel-tests/qemu/ext4-smoke.py` y `ext4-rw-smoke.py` usan
+  imagenes reales creadas con `mkfs.ext4`; el primero verifica `ls /mnt` y
+  `cat /mnt/hello.txt` y el segundo ejercita create/write/mkdir/rename/append/
+  truncate/hard link/symlink/unlink/rmdir con verificacion `e2fsck -fn`.
 
 ## Limitaciones de la fase 2
 
@@ -226,18 +272,25 @@ Rechazado con error tipado:
   antes de borrar el origen), pero no hay atomicidad ante caidas.
 - MMP (`INCOMPAT_MMP`) se rechaza en escritura: no se implementa el protocolo
   de multi-mount protection.
-- Sin soporte de htree: los directorios indexados se rechazan en cualquier
-  mutacion. Tampoco se convierten directorios lineales a htree.
-- Sin cuotas, project quotas, xattrs, ACLs, verity, ficheros especiales ni
-  creacion de dispositivos. La contabilidad de quotas no se actualiza.
+- Htree: los directorios `INDEX_FL` de profundidad 0 se convierten a lineales
+  de forma segura al mutar; los de profundidad > 0 se rechazan con
+  `UnsupportedFeature`. Tampoco se convierten directorios lineales a htree.
+- Sin cuotas, project quotas ni verity; la contabilidad de quotas no se
+  actualiza. Los xattrs (`user.*`, `trusted.*`, `security.*`, ACLs
+  `system.posix_acl_*`) y los nodos especiales (`mknod` con `dev_t` en
+  `i_block[0]`) sí se persisten; los xattrs `EA_INODE` se rechazan. Los
+  timestamps se guardan en segundos (sin nanosegundos).
 - Sin escritura en huecos sparse ni conversion de extents unwritten: el nuevo
   contenido se asigna en bloques nuevos. `truncate` conserva los huecos
   existentes y los trata como ceros.
 - Sin crecer ficheros legacy mas alla de 12 directos + un indirecto simple.
 - Sin liberar bloques de directorios que se quedan vacios (los directorios no
   encogen); solo se reutilizan sus huecos.
-- Sin cache de inodos/extents ni page cache; cada operacion vuelve al
-  `BlockDevice`. El rendimiento no esta optimizado.
+- Sin page cache ni cache de extents: cada operacion consulta el
+  `BlockDevice`, salvo el ultimo bloque de tabla de inodos reutilizado por
+  `inode`/`read_inode_raw`. Las APIs `*_at` y la omision de escrituras de
+  inodo sin cambios reducen el trabajo por operacion; el adaptador de
+  `kernel-fs` anade la cache de bloques con escritura diferida por barrera.
 - Sin hilos: `Ext4` necesita `&mut self`; el kernel lo protege con un
   `SpinLock`.
 - Los tiempos (`atime`/`ctime`/`mtime`) los aporta el llamante; la libreria no
@@ -258,7 +311,10 @@ cargo check -p kernel-fs --all-targets --offline
 ```
 
 Al ser miembro del workspace raiz, `cargo test --workspace --offline` tambien
-ejecuta sus tests.
+ejecuta sus tests. La suite suma 112 tests en total (77 unitarios de `src/` y
+35 de integracion en `tests/`, incluido `tests/at_api.rs` para las variantes
+`*_at`); `readdir_inode` se usa desde el adaptador de `kernel-fs` para cachear
+listados de directorio.
 
 Los tests unitarios usan bytes sinteticos y no necesitan herramientas
 externas; incluyen round-trips de checksums, codificacion de superbloque/GDT/
@@ -288,7 +344,9 @@ Los tests de integracion crean imagenes temporales con `mkfs.ext4` y, si
 - Reapertura en modo solo-lectura tras cada grupo de operaciones y verificacion
   del contenido y de los contadores libres.
 - Imagen densa convertida a htree con `e2fsck -D` para verificar que las
-  mutaciones se rechazan sin corromper nada.
+  mutaciones convierten la raiz indexada de profundidad 0 a lineal sin
+  corromper el directorio; los htree de profundidad > 0 se rechazan con
+  `UnsupportedFeature`.
 
 Si `mkfs.ext4` no esta disponible, los tests de imagen se saltan con un mensaje
 y los unitarios siguen ejecutandose. Si `e2fsck` no esta disponible, la

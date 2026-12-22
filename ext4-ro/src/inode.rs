@@ -172,6 +172,32 @@ impl Inode {
         self.mode & 0o7777
     }
 
+    /// Linux `dev_t` reported for character and block device nodes.
+    ///
+    /// ext4 stores the device number in the first 32-bit word of `i_block`
+    /// using the kernel `new_encode_dev` layout.
+    pub fn device_number(&self) -> u64 {
+        if !matches!(
+            self.file_type(),
+            Some(FileType::Character | FileType::Block)
+        ) {
+            return 0;
+        }
+        u64::from(le_u32(&self.block, 0).unwrap_or(0))
+    }
+
+    /// Encode a major/minor pair the way ext4 stores device numbers.
+    pub const fn encode_device(major: u32, minor: u32) -> u32 {
+        (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12)
+    }
+
+    /// Decode an ext4 device number into `(major, minor)`.
+    pub const fn decode_device(dev: u32) -> (u32, u32) {
+        let major = (dev >> 8) & 0xfff;
+        let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+        (major, minor)
+    }
+
     /// Encode the decoded fields into an inode image.
     ///
     /// The caller supplies a buffer of at least 128 bytes (normally

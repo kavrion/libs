@@ -40,7 +40,20 @@ fn bit_put(bitmap: &mut [u8], bit: u64, allocated: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// Load eight bitmap bytes at `bit / 8` as a little-endian word.
+fn word_at(bitmap: &[u8], bit: u64) -> Option<u64> {
+    let byte = usize::try_from(bit / 8).ok()?;
+    let slice = bitmap.get(byte..byte.checked_add(8)?)?;
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(slice);
+    Some(u64::from_le_bytes(raw))
+}
+
 /// Find the first run of `count` consecutive zero bits in `[start, end)`.
+///
+/// Scans aligned 64-bit words with trailing-zero/one counts instead of one
+/// bit at a time; first-fit results are identical but large ext4 volumes no
+/// longer turn sequential 4 KiB allocations into billions of bit tests.
 pub(crate) fn find_run(bitmap: &[u8], start: u64, end: u64, count: u32) -> Option<u64> {
     if count == 0 || start >= end {
         return None;
@@ -49,15 +62,85 @@ pub(crate) fn find_run(bitmap: &[u8], start: u64, end: u64, count: u32) -> Optio
     if count > end - start {
         return None;
     }
-    let mut run = 0u64;
     let mut bit = start;
+    let mut run_len = 0u64;
+    let mut run_start = start;
+
+    while bit < end && bit % 64 != 0 {
+        if bit_get(bitmap, bit) {
+            run_len = 0;
+        } else {
+            if run_len == 0 {
+                run_start = bit;
+            }
+            run_len += 1;
+            if run_len >= count {
+                return Some(run_start);
+            }
+        }
+        bit += 1;
+    }
+
+    while bit + 64 <= end {
+        let Some(word) = word_at(bitmap, bit) else {
+            break;
+        };
+        if word == u64::MAX {
+            run_len = 0;
+            bit += 64;
+            continue;
+        }
+        if word == 0 {
+            if run_len == 0 {
+                run_start = bit;
+            }
+            run_len += 64;
+            if run_len >= count {
+                return Some(run_start);
+            }
+            bit += 64;
+            continue;
+        }
+        let mut pos = 0u64;
+        while pos < 64 {
+            let shifted = (!word) >> pos;
+            if shifted == 0 {
+                run_len = 0;
+                break;
+            }
+            let ones = u64::from(shifted.trailing_zeros());
+            if ones > 0 {
+                run_len = 0;
+                pos += ones;
+                if pos >= 64 {
+                    break;
+                }
+            }
+            if run_len == 0 {
+                run_start = bit + pos;
+            }
+            let remaining = 64 - pos;
+            let zeros = (word >> pos).trailing_zeros() as u64;
+            let zeros = zeros.min(remaining);
+            run_len += zeros;
+            if run_len >= count {
+                return Some(run_start);
+            }
+            pos += zeros;
+        }
+        bit += 64;
+    }
+
     while bit < end {
         if bit_get(bitmap, bit) {
-            run = 0;
+            run_len = 0;
         } else {
-            run += 1;
-            if run == count {
-                return Some(bit + 1 - count);
+            if run_len == 0 {
+                run_start = bit;
+            }
+            run_len += 1;
+            if run_len >= count {
+                return Some(run_start);
             }
         }
         bit += 1;
@@ -68,6 +151,19 @@ pub(crate) fn find_run(bitmap: &[u8], start: u64, end: u64, count: u32) -> Optio
 /// Number of consecutive zero bits at the end of `[0, end)`.
 pub(crate) fn trailing_zeroes(bitmap: &[u8], end: u64) -> u32 {
     let mut count = 0u64;
+    let mut remaining = end;
+    while remaining >= 8 && remaining % 8 == 0 {
+        let Some(byte) = bitmap.get((remaining / 8 - 1) as usize).copied() else {
+            break;
+        };
+        if byte == 0 {
+            count += 8;
+            remaining -= 8;
+        } else {
+            count += u64::from(byte.leading_zeros());
+            return u32::try_from(count).unwrap_or(u32::MAX);
+        }
+    }
     while count < end && !bit_get(bitmap, end - 1 - count) {
         count += 1;
     }
@@ -140,6 +236,90 @@ impl<D: WritableBlockDevice> Ext4<D> {
             return Ok(first);
         }
         Err(WriteError::NoSpace)
+    }
+
+    /// Allocate `count` blocks preferring the free run at or after `hint`.
+    pub fn allocate_blocks_near(
+        &mut self,
+        hint: Option<u64>,
+        count: u32,
+    ) -> Result<u64, WriteError> {
+        self.ensure_write_supported()?;
+        if count == 0 {
+            return Err(Error::InvalidArgument.into());
+        }
+        if self.superblock.free_blocks_count() < u64::from(count) {
+            return Err(WriteError::NoSpace);
+        }
+        if let Some(hint) = hint {
+            let first_data = u64::from(self.superblock.first_data_block);
+            let per_group = u64::from(self.superblock.blocks_per_group);
+            if per_group != 0 && hint >= first_data {
+                let relative = hint - first_data;
+                let start_group = u32::try_from(relative / per_group).unwrap_or(u32::MAX);
+                let start_bit = relative % per_group;
+                if start_group < self.group_count {
+                    if let Some(first) =
+                        self.allocate_in_group_from(start_group, start_bit, count)?
+                    {
+                        return Ok(first);
+                    }
+                    for group in (start_group + 1)..self.group_count {
+                        if let Some(first) = self.allocate_in_group_from(group, 0, count)? {
+                            return Ok(first);
+                        }
+                    }
+                    for group in 0..start_group {
+                        if let Some(first) = self.allocate_in_group_from(group, 0, count)? {
+                            return Ok(first);
+                        }
+                    }
+                }
+            }
+        }
+        self.allocate_blocks(count)
+    }
+
+    fn allocate_in_group_from(
+        &mut self,
+        group: u32,
+        start_bit: u64,
+        count: u32,
+    ) -> Result<Option<u64>, WriteError> {
+        let desc = self.group(group)?;
+        if desc.flags & BG_BLOCK_UNINIT != 0 || desc.free_blocks < count {
+            return Ok(None);
+        }
+        let valid = u64::from(group_block_count(&self.superblock, group)?);
+        if start_bit >= valid {
+            return Ok(None);
+        }
+        let mut bitmap = self.read_block_vec(desc.block_bitmap)?;
+        let Some(bit) = find_run(&bitmap, start_bit, valid, count) else {
+            return Ok(None);
+        };
+        let end = bit
+            .checked_add(u64::from(count))
+            .ok_or(Error::OutOfBounds)?;
+        for index in bit..end {
+            bit_put(&mut bitmap, index, true)?;
+        }
+        let first = group_first_block(&self.superblock, group)?
+            .checked_add(bit)
+            .ok_or(Error::OutOfBounds)?;
+        let group_free = desc
+            .free_blocks
+            .checked_sub(count)
+            .ok_or(Error::Corrupted)?;
+        self.groups[group as usize].free_blocks = group_free;
+        let total = self
+            .superblock
+            .free_blocks_count()
+            .checked_sub(u64::from(count))
+            .ok_or(Error::Corrupted)?;
+        self.superblock.set_free_blocks_count(total)?;
+        self.write_block_bitmap(group, &bitmap)?;
+        Ok(Some(first))
     }
 
     /// Free one previously allocated block.

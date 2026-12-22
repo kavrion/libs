@@ -29,17 +29,21 @@ mod device;
 mod dir;
 mod extent;
 mod group;
+mod htree;
 mod inode;
 mod layout;
 mod metadata;
 mod mutate;
 mod path;
 mod rename;
+mod special;
 mod superblock;
 #[cfg(test)]
 mod tests;
 mod truncate;
 mod write;
+mod write_at;
+mod xattr;
 
 use alloc::vec::Vec;
 
@@ -63,6 +67,10 @@ pub use superblock::{
     STATE_ERROR, STATE_VALID, Superblock,
 };
 pub use write::CreateOptions;
+pub use xattr::{
+    XATTR_CREATE, XATTR_INDEX_POSIX_ACL_ACCESS, XATTR_INDEX_POSIX_ACL_DEFAULT,
+    XATTR_INDEX_SECURITY, XATTR_INDEX_TRUSTED, XATTR_INDEX_USER, XATTR_MAGIC, XATTR_REPLACE,
+};
 
 /// ext4 superblock magic (`0xEF53`) at superblock offset 56.
 pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
@@ -250,6 +258,10 @@ pub struct Ext4<D> {
     pub(crate) group_count: u32,
     pub(crate) raw_superblock: [u8; EXT4_SUPERBLOCK_SIZE],
     pub(crate) gdt_raw: Vec<u8>,
+    /// Last inode-table block read, reused by `inode()` and `read_inode_raw()`
+    /// so scanning a directory that spans many inodes does not allocate and
+    /// copy one filesystem block per inode.
+    pub(crate) inode_block: Option<(u64, Vec<u8>)>,
 }
 
 impl<D: BlockDevice> Ext4<D> {
@@ -276,6 +288,7 @@ impl<D: BlockDevice> Ext4<D> {
             group_count,
             raw_superblock: raw,
             gdt_raw,
+            inode_block: None,
         })
     }
 
@@ -334,12 +347,15 @@ impl<D: BlockDevice> Ext4<D> {
         self.superblock.uuid()
     }
 
-    /// Read and validate an inode by number.
-    pub fn inode(&mut self, ino: u32) -> Result<Inode, Error> {
+    /// Locate an inode table entry as `(filesystem block, offset in block)`.
+    pub(crate) fn inode_table_location(&self, ino: u32) -> Result<(u64, usize), Error> {
         if ino == 0 || ino > self.superblock.inodes_count {
             return Err(Error::InvalidInode);
         }
         let inodes_per_group = self.superblock.inodes_per_group;
+        if inodes_per_group == 0 {
+            return Err(Error::InvalidSuperblock);
+        }
         let group_index = (ino - 1) / inodes_per_group;
         let index = (ino - 1) % inodes_per_group;
         let inode_table = self
@@ -364,12 +380,76 @@ impl<D: BlockDevice> Ext4<D> {
         if end > block_size {
             return Err(Error::Corrupted);
         }
-        let mut block = device::zeroed_vec(block_size)?;
-        self.read_fs_block(table_block, &mut block)?;
-        let raw = block.get(within..end).ok_or(Error::Corrupted)?;
+        if table_block >= self.superblock.blocks_count() {
+            return Err(Error::OutOfBounds);
+        }
+        Ok((table_block, within))
+    }
+
+    /// Read and validate an inode by number.
+    pub fn inode(&mut self, ino: u32) -> Result<Inode, Error> {
+        let (table_block, within) = self.inode_table_location(ino)?;
+        let inode_size = self.superblock.inode_size() as usize;
+        let block_size = self.block_size as usize;
+        let cached = matches!(
+            self.inode_block.as_ref(),
+            Some((block, _)) if *block == table_block
+        );
+        if !cached {
+            let mut buffer = match self.inode_block.take() {
+                Some((_, mut buffer)) if buffer.len() == block_size => {
+                    buffer.fill(0);
+                    buffer
+                }
+                _ => device::zeroed_vec(block_size)?,
+            };
+            self.read_fs_block(table_block, &mut buffer)?;
+            self.inode_block = Some((table_block, buffer));
+        }
+        let raw = self
+            .inode_block
+            .as_ref()
+            .ok_or(Error::Corrupted)?
+            .1
+            .get(within..within + inode_size)
+            .ok_or(Error::Corrupted)?;
         let parsed = Inode::parse(ino, raw)?;
         parsed.validate()?;
         Ok(parsed)
+    }
+
+    /// Read a run of whole filesystem blocks starting at `first_block`.
+    ///
+    /// `buf.len()` must be a non-zero multiple of the filesystem block size.
+    /// Forwarded as one device read when the block geometry is aligned,
+    /// letting the kernel cache/driver batch the transfer.
+    pub(crate) fn read_fs_blocks(&mut self, first_block: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let block_size = self.block_size as usize;
+        if block_size == 0 || buf.is_empty() || buf.len() % block_size != 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let blocks = u64::try_from(buf.len() / block_size).map_err(|_| Error::OutOfBounds)?;
+        let end_block = first_block.checked_add(blocks).ok_or(Error::OutOfBounds)?;
+        if first_block >= self.superblock.blocks_count()
+            || end_block > self.superblock.blocks_count()
+        {
+            return Err(Error::OutOfBounds);
+        }
+        let device_block_size = self.device.block_size();
+        if self.block_size >= device_block_size && self.block_size % device_block_size == 0 {
+            let first = first_block
+                .checked_mul(u64::from(self.block_size / device_block_size))
+                .ok_or(Error::OutOfBounds)?;
+            self.device.read_blocks(first, buf)
+        } else {
+            for (index, chunk) in buf.chunks_mut(block_size).enumerate() {
+                let block = first_block
+                    .checked_add(u64::try_from(index).map_err(|_| Error::OutOfBounds)?)
+                    .ok_or(Error::OutOfBounds)?;
+                self.read_fs_block(block, chunk)?;
+            }
+            Ok(())
+        }
     }
 
     /// Read one filesystem block into `buf` (which must be exactly one block).
@@ -411,6 +491,41 @@ impl<D: BlockDevice> device::BlockSource for Ext4<D> {
 }
 
 impl<D: WritableBlockDevice> Ext4<D> {
+    /// Write a run of whole filesystem blocks starting at `first_block`.
+    ///
+    /// `buf.len()` must be a non-zero multiple of the filesystem block size.
+    /// When the filesystem block is a multiple of the device block size the
+    /// whole range is forwarded in one device request, letting the kernel
+    /// block driver batch contiguous DMA transfers.
+    pub(crate) fn write_fs_blocks(&mut self, first_block: u64, buf: &[u8]) -> Result<(), Error> {
+        let block_size = self.block_size as usize;
+        if block_size == 0 || buf.is_empty() || buf.len() % block_size != 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let blocks = u64::try_from(buf.len() / block_size).map_err(|_| Error::OutOfBounds)?;
+        let end_block = first_block.checked_add(blocks).ok_or(Error::OutOfBounds)?;
+        if first_block >= self.superblock.blocks_count()
+            || end_block > self.superblock.blocks_count()
+        {
+            return Err(Error::OutOfBounds);
+        }
+        let device_block_size = self.device.block_size();
+        if self.block_size >= device_block_size && self.block_size % device_block_size == 0 {
+            let first = first_block
+                .checked_mul(u64::from(self.block_size / device_block_size))
+                .ok_or(Error::OutOfBounds)?;
+            self.device.write_blocks(first, buf)
+        } else {
+            for (index, chunk) in buf.chunks(block_size).enumerate() {
+                let block = first_block
+                    .checked_add(u64::try_from(index).map_err(|_| Error::OutOfBounds)?)
+                    .ok_or(Error::OutOfBounds)?;
+                self.write_fs_block(block, chunk)?;
+            }
+            Ok(())
+        }
+    }
+
     /// Write one filesystem block from `buf` (which must be exactly one block).
     pub(crate) fn write_fs_block(&mut self, block: u64, buf: &[u8]) -> Result<(), Error> {
         let block_size = self.block_size;

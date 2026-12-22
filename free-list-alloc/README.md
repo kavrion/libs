@@ -1,7 +1,7 @@
 # free-list-alloc
 
 Allocator de lista libre acotado sobre una arena estatica, para stubs de
-arranque y kernels `no_std`. Vive en `/libs` y es miembro del workspace raiz;
+arranque y kernels `no_std`. Vive en `libs/` y es miembro del workspace raiz;
 no depende del kernel, de `kernel-core` ni de hardware, y no usa crates
 externos.
 
