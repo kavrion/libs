@@ -73,6 +73,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             self.ensure_absent_in(parent, name)?;
         }
         let ino = self.allocate_inode()?;
+        let generation = self.next_inode_generation(ino)?;
         let block_size = self.block_size as usize;
         let data_block = match self.allocate_block() {
             Ok(block) => block,
@@ -96,7 +97,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             self.dir_dir_type(),
             self.superblock.has_metadata_csum(),
         )
-        .and_then(|()| checksum::dirblock_set(&self.superblock, ino, 0, &mut data));
+        .and_then(|()| checksum::dirblock_set(&self.superblock, ino, generation, &mut data));
         if let Err(error) = initialized {
             let _ = self.free_block(data_block);
             let _ = self.free_inode(ino);
@@ -143,7 +144,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             links_count: 2,
             blocks,
             flags: if extents { EXTENTS_FL } else { 0 },
-            generation: 0,
+            generation,
             file_acl: 0,
             block: built.block,
             extra_isize: self.new_extra_isize(),
@@ -286,6 +287,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 .get_mut(..target.len())
                 .ok_or(Error::Corrupted)?
                 .copy_from_slice(target);
+            let generation = self.next_inode_generation(ino)?;
             let inode = Inode {
                 ino,
                 mode,
@@ -299,7 +301,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 links_count: 1,
                 blocks: 0,
                 flags: 0,
-                generation: 0,
+                generation,
                 file_acl: 0,
                 block,
                 extra_isize: self.new_extra_isize(),
@@ -330,6 +332,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 return Err(error);
             }
         };
+        let generation = self.next_inode_generation(ino)?;
         let inode = Inode {
             ino,
             mode,
@@ -343,7 +346,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             links_count: 1,
             blocks,
             flags: if extents { EXTENTS_FL } else { 0 },
-            generation: 0,
+            generation,
             file_acl: 0,
             block: built.block,
             extra_isize: self.new_extra_isize(),

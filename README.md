@@ -28,7 +28,7 @@ Candidatos:
 | Librería | Uso | Estado |
 |---|---|---|
 | `ext4-ro` | parser ext4 read-only y escritura acotada sin journal para rootfs Arch (F3) | implementado, host-testeado e integrado en `kernel-fs` |
-| `free-list-alloc` | allocator de lista libre sobre arena estática para el heap del stub UEFI/kernel | implementado, host-testeado e integrado en el stub (arena de 512 MiB) |
+| `free-list-alloc` | allocator de bins por tamaño sobre arena estática para el heap del stub UEFI/kernel | implementado, host-testeado e integrado en el stub (arena de 512 MiB) |
 | `kma` | parser/validador de módulos Kavrion | promovido a `kavrion/kernel-libs/kma` (38 tests; cargador KMA-M0..M3 en `kernel-core`) |
 | `9p-codec` | protocolo 9p/virtio-fs | pendiente |
 | `acpi-aml` | AML/namespace de ACPI | pendiente |

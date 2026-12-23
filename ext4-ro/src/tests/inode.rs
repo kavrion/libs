@@ -126,6 +126,11 @@ fn detects_fast_and_slow_symlinks() {
     let slow = Inode::parse(15, &raw).unwrap();
     assert!(slow.is_symlink());
     assert!(!slow.is_fast_symlink());
+
+    put_u32(&mut raw, 28, 0);
+    put_u32(&mut raw, 4, 60);
+    let boundary = Inode::parse(15, &raw).unwrap();
+    assert!(!boundary.is_fast_symlink());
 }
 
 #[test]

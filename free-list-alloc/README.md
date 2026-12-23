@@ -52,17 +52,21 @@ ignora en vez de corromper la lista.
 | `FreeListAllocator::alloc(size, align)` | First-fit; devuelve `Option<NonNull<u8>>`. |
 | `FreeListAllocator::dealloc(ptr)` | Libera y coalesce; `unsafe`. |
 | `arena_len()` / `is_initialized()` | Diagnostico de la arena. |
-| `free_bytes()` / `largest_free()` | Recorrido O(n) de la lista libre (tests y logs). |
+| `free_bytes()` / `largest_free()` | Recorrido O(n) de todos los bins libres (tests y logs). |
 | `InitError` | `AlreadyInitialized`, `Empty`, `Misaligned`, `TooSmall`, `Overflow`. |
 | `ARENA_ALIGN`, `BLOCK_ALIGN`, `HEADER_SIZE`, `MIN_BLOCK_SIZE` | Constantes de geometria. |
 
 ## Diseno
 
-Cada bloque tiene una cabecera de 4 palabras (`size`, `prev_size`, `state`,
-`link`) alineada a 16 bytes. `size` es el tamano total del bloque (cabecera,
-padding y payload) y siempre es multiplo de 16; `prev_size` permite coalescer
-hacia atras en O(1). La lista libre esta ordenada por direccion y usa first-fit,
-split del sobrante y coalescing con los vecinos libres.
+Cada bloque tiene una cabecera de 4 palabras alineada a 16 bytes: tamano con
+el estado empaquetado en los bits bajos, `prev_size`, `link` siguiente y
+`prev_link` anterior. El tamano es el total del bloque (cabecera, padding y
+payload) y siempre es multiplo de 16; `prev_size` permite coalescer hacia
+atras en O(1) y los dos enlaces mantienen listas dobles por clase de tamano.
+Los bloques se reparten en bins exactos de 16 bytes hasta 8 KiB y bins
+logaritmicos para bloques mayores; `alloc` elige el primer bin con un bloque
+que quepa (split del sobrante), `dealloc` enlaza/desenlaza en O(1) y coalesca
+con los vecinos libres. El payload de un bloque libre no se modifica.
 
 El puntero de usuario se calcula como `align_up(bloque + HEADER_SIZE, align)`,
 asi que las alineaciones mayores que 16 se resuelven dentro del propio bloque
@@ -88,7 +92,8 @@ Tamano total, padding y direcciones se calculan con `checked_add`/
 - No implementa `realloc`; el `GlobalAlloc` del stub usa el `realloc` por
   defecto (alloc + copia + dealloc).
 - El coste por asignacion es la cabecera (32 bytes en x86_64) mas el redondeo
-  a 16 bytes y el padding de alineacion.
+  a 16 bytes y el padding de alineacion; `alloc`/`dealloc` son O(1) amortizado
+  en el caso comun de bins exactos y no recorren la lista global.
 - Un `dealloc` con un puntero inventado que pase todas las validaciones sigue
   siendo responsabilidad del llamante (`unsafe`); no hay registro de
   asignaciones.

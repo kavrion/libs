@@ -47,22 +47,52 @@ pub const BLOCK_ALIGN: usize = 16;
 const STATE_FREE: usize = 0;
 const STATE_ALLOCATED: usize = 1;
 const STATE_RETIRED: usize = 2;
+const STATE_MASK: usize = 0x7;
 
 /// Token tag used to validate the backref on release.
 const BACKREF_MAGIC: usize = 0x4652_4545_4c49_5354;
 
 #[repr(C)]
 struct Header {
-    size: usize,
+    /// Whole block size with the state packed in the low bits.
+    size_state: usize,
     prev_size: usize,
-    state: usize,
+    /// Next free block in the same size bin.
     link: usize,
+    /// Previous free block in the same size bin.
+    prev_link: usize,
+}
+
+impl Header {
+    fn size(&self) -> usize {
+        self.size_state & !STATE_MASK
+    }
+
+    fn state(&self) -> usize {
+        self.size_state & STATE_MASK
+    }
 }
 
 /// Size of the block header in bytes.
 pub const HEADER_SIZE: usize = size_of::<Header>();
 /// Smallest free block kept as an independent list entry.
 pub const MIN_BLOCK_SIZE: usize = HEADER_SIZE + BLOCK_ALIGN;
+
+/// Exact-size bins for block sizes below `EXACT_BINS * BLOCK_ALIGN` bytes.
+const EXACT_BINS: usize = 512;
+/// Logarithmic bins for larger blocks.
+const LARGE_BINS: usize = 16;
+const BIN_COUNT: usize = EXACT_BINS + LARGE_BINS;
+
+fn bin_for_size(size: usize) -> usize {
+    let units = size / BLOCK_ALIGN;
+    if units < EXACT_BINS {
+        return units;
+    }
+    let ratio = units / EXACT_BINS;
+    let index = (usize::BITS - ratio.leading_zeros() - 1) as usize;
+    EXACT_BINS + index.min(LARGE_BINS - 1)
+}
 
 const _: () = {
     assert!(HEADER_SIZE >= 3 * size_of::<usize>());
@@ -104,7 +134,8 @@ impl InitError {
 /// global allocator) must serialize [`alloc`](Self::alloc) and
 /// [`dealloc`](Self::dealloc) themselves.
 pub struct FreeListAllocator {
-    head: usize,
+    bins: [usize; BIN_COUNT],
+    tails: [usize; BIN_COUNT],
     arena_start: usize,
     arena_end: usize,
     initialized: bool,
@@ -114,7 +145,8 @@ impl FreeListAllocator {
     /// Create an uninitialized allocator.
     pub const fn empty() -> Self {
         Self {
-            head: 0,
+            bins: [0; BIN_COUNT],
+            tails: [0; BIN_COUNT],
             arena_start: 0,
             arena_end: 0,
             initialized: false,
@@ -160,7 +192,9 @@ impl FreeListAllocator {
         }
         self.arena_start = start;
         self.arena_end = end;
-        self.head = start;
+        let bin = bin_for_size(len);
+        self.bins[bin] = start;
+        self.tails[bin] = start;
         self.initialized = true;
         Ok(())
     }
@@ -174,72 +208,77 @@ impl FreeListAllocator {
         if !self.initialized || size == 0 || align == 0 || !align.is_power_of_two() {
             return None;
         }
-
-        let mut current = self.head;
-        let mut prev = 0usize;
-        while current != 0 {
-            if !self.valid_header(current) {
-                return None;
-            }
-            // SAFETY: `valid_header` checked the address and header bounds.
-            let block = unsafe { self.read_header(current) };
-            if block.state != STATE_FREE
-                || block.size < MIN_BLOCK_SIZE
-                || block.size % BLOCK_ALIGN != 0
-            {
-                return None;
-            }
-            let block_end = match current.checked_add(block.size) {
-                Some(end) if end <= self.arena_end => end,
-                _ => return None,
-            };
-
-            let payload = align_up(current.checked_add(HEADER_SIZE)?, align)?;
-            let need = align_up(
-                payload.checked_sub(current)?.checked_add(size)?,
-                BLOCK_ALIGN,
-            )?;
-            if need <= block.size {
-                let remaining = block.size - need;
-                // SAFETY: `start` came from the free list, so it is the
-                // predecessor link that points at `current`.
-                unsafe { self.unlink(prev, current) };
-
-                let (allocated_size, tail) = if remaining >= MIN_BLOCK_SIZE {
-                    (need, Some((current + need, remaining)))
-                } else {
-                    (block.size, None)
+        let min_need = align_up(HEADER_SIZE.checked_add(size)?, BLOCK_ALIGN)?;
+        let first_bin = bin_for_size(min_need);
+        for bin in first_bin..BIN_COUNT {
+            let mut current = self.bins[bin];
+            while current != 0 {
+                if !self.valid_header(current) {
+                    return None;
+                }
+                // SAFETY: `valid_header` checked the address and header bounds.
+                let block = unsafe { self.read_header(current) };
+                if block.state() != STATE_FREE
+                    || block.size() < MIN_BLOCK_SIZE
+                    || block.size() % BLOCK_ALIGN != 0
+                {
+                    return None;
+                }
+                let block_end = match current.checked_add(block.size()) {
+                    Some(end) if end <= self.arena_end => end,
+                    _ => return None,
                 };
-                // SAFETY: `current` is a valid block inside the arena.
-                unsafe {
-                    self.write_header(current, allocated_size, block.prev_size, STATE_ALLOCATED, 0);
-                }
-                if let Some((tail_addr, tail_size)) = tail {
-                    // SAFETY: the tail starts at the 16-byte multiple `need`
-                    // inside the old free block.
+                let next = block.link;
+                let payload = align_up(current.checked_add(HEADER_SIZE)?, align)?;
+                let need = align_up(
+                    payload.checked_sub(current)?.checked_add(size)?,
+                    BLOCK_ALIGN,
+                )?;
+                if need <= block.size() {
+                    let remaining = block.size() - need;
+                    // SAFETY: `current` came from the free list bin.
+                    unsafe { self.unlink_node(current) };
+
+                    let (allocated_size, tail) = if remaining >= MIN_BLOCK_SIZE {
+                        (need, Some((current + need, remaining)))
+                    } else {
+                        (block.size(), None)
+                    };
+                    // SAFETY: `current` is a valid block inside the arena.
                     unsafe {
-                        self.write_header(tail_addr, tail_size, allocated_size, STATE_FREE, 0);
+                        self.write_header(
+                            current,
+                            allocated_size,
+                            block.prev_size,
+                            STATE_ALLOCATED,
+                            0,
+                        );
                     }
-                    if block_end < self.arena_end {
+                    if let Some((tail_addr, tail_size)) = tail {
+                        // SAFETY: the tail starts at the 16-byte multiple `need`
+                        // inside the old free block.
+                        unsafe {
+                            self.write_header(tail_addr, tail_size, allocated_size, STATE_FREE, 0);
+                        }
+                        if block_end < self.arena_end {
+                            // SAFETY: `block_end` is the next block header.
+                            unsafe { self.set_prev_size(block_end, tail_size) };
+                        }
+                        // SAFETY: the tail is a free block not linked yet.
+                        unsafe { self.insert_free(tail_addr) };
+                    } else if block_end < self.arena_end {
                         // SAFETY: `block_end` is the next block header.
-                        unsafe { self.set_prev_size(block_end, tail_size) };
+                        unsafe { self.set_prev_size(block_end, allocated_size) };
                     }
-                    // SAFETY: the tail is a free block not linked yet.
-                    unsafe { self.insert_free(tail_addr) };
-                } else if block_end < self.arena_end {
-                    // SAFETY: `block_end` is the next block header.
-                    unsafe { self.set_prev_size(block_end, allocated_size) };
+
+                    let token_addr = payload - size_of::<usize>();
+                    // SAFETY: the token lies between the header and the payload
+                    // and is aligned to `usize`.
+                    unsafe { ptr::write(token_addr as *mut usize, current ^ BACKREF_MAGIC) };
+                    return NonNull::new(payload as *mut u8);
                 }
-
-                let token_addr = payload - size_of::<usize>();
-                // SAFETY: the token lies between the header and the payload
-                // and is aligned to `usize`.
-                unsafe { ptr::write(token_addr as *mut usize, current ^ BACKREF_MAGIC) };
-                return NonNull::new(payload as *mut u8);
+                current = next;
             }
-
-            prev = current;
-            current = block.link;
         }
         None
     }
@@ -280,13 +319,13 @@ impl FreeListAllocator {
         }
         // SAFETY: `valid_header` checked the recovered header address.
         let block = unsafe { self.read_header(header_addr) };
-        if block.state != STATE_ALLOCATED
-            || block.size < MIN_BLOCK_SIZE
-            || block.size % BLOCK_ALIGN != 0
+        if block.state() != STATE_ALLOCATED
+            || block.size() < MIN_BLOCK_SIZE
+            || block.size() % BLOCK_ALIGN != 0
         {
             return;
         }
-        let block_end = match header_addr.checked_add(block.size) {
+        let block_end = match header_addr.checked_add(block.size()) {
             Some(end) if end <= self.arena_end => end,
             _ => return,
         };
@@ -307,7 +346,8 @@ impl FreeListAllocator {
             }
             // SAFETY: `valid_header(prev_addr)` succeeded just above.
             let prev = unsafe { self.read_header(prev_addr) };
-            if prev.size != block.prev_size || prev_addr.checked_add(prev.size) != Some(header_addr)
+            if prev.size() != block.prev_size
+                || prev_addr.checked_add(prev.size()) != Some(header_addr)
             {
                 return;
             }
@@ -319,27 +359,27 @@ impl FreeListAllocator {
         unsafe { ptr::write(token_addr as *mut usize, 0) };
 
         let mut start = header_addr;
-        let mut size = block.size;
+        let mut size = block.size();
         let mut prev_size = block.prev_size;
 
         let next_addr = start + size;
         if self.valid_header(next_addr) {
             // SAFETY: `valid_header(next_addr)` succeeded just above.
             let next = unsafe { self.read_header(next_addr) };
-            if next.state == STATE_FREE
+            if next.state() == STATE_FREE
                 && next.prev_size == size
-                && next.size >= MIN_BLOCK_SIZE
-                && next.size % BLOCK_ALIGN == 0
+                && next.size() >= MIN_BLOCK_SIZE
+                && next.size() % BLOCK_ALIGN == 0
                 && next_addr
-                    .checked_add(next.size)
+                    .checked_add(next.size())
                     .is_some_and(|end| end <= self.arena_end)
             {
                 // SAFETY: `next_addr` is the immediate successor free block.
                 unsafe {
-                    self.unlink_addr(next_addr);
+                    self.unlink_node(next_addr);
                     self.set_state(next_addr, STATE_RETIRED);
                 }
-                size += next.size;
+                size += next.size();
             }
         }
 
@@ -347,17 +387,17 @@ impl FreeListAllocator {
             let prev_addr = start - prev_size;
             // SAFETY: `start`/`prev_size` come from a validated block chain.
             let prev = unsafe { self.read_header(prev_addr) };
-            if prev.state == STATE_FREE
-                && prev.size == prev_size
-                && prev.size >= MIN_BLOCK_SIZE
-                && prev.size % BLOCK_ALIGN == 0
+            if prev.state() == STATE_FREE
+                && prev.size() == prev_size
+                && prev.size() >= MIN_BLOCK_SIZE
+                && prev.size() % BLOCK_ALIGN == 0
             {
                 // SAFETY: `prev_addr` is the immediate predecessor free block.
                 unsafe {
-                    self.unlink_addr(prev_addr);
+                    self.unlink_node(prev_addr);
                     self.set_state(header_addr, STATE_RETIRED);
                 }
-                size += prev.size;
+                size += prev.size();
                 start = prev_addr;
                 prev_size = prev.prev_size;
             }
@@ -391,12 +431,14 @@ impl FreeListAllocator {
     /// This is a diagnostic helper; it walks the free list in O(n).
     pub fn free_bytes(&self) -> usize {
         let mut total = 0usize;
-        let mut current = self.head;
-        while current != 0 {
-            // SAFETY: `current` came from a free-list link or the head.
-            let block = unsafe { self.read_header(current) };
-            total = total.saturating_add(block.size);
-            current = block.link;
+        for bin in 0..BIN_COUNT {
+            let mut current = self.bins[bin];
+            while current != 0 {
+                // SAFETY: `current` came from a free-list link or a bin head.
+                let block = unsafe { self.read_header(current) };
+                total = total.saturating_add(block.size());
+                current = block.link;
+            }
         }
         total
     }
@@ -406,12 +448,14 @@ impl FreeListAllocator {
     /// This is a diagnostic helper; it walks the free list in O(n).
     pub fn largest_free(&self) -> usize {
         let mut largest = 0usize;
-        let mut current = self.head;
-        while current != 0 {
-            // SAFETY: `current` came from a free-list link or the head.
-            let block = unsafe { self.read_header(current) };
-            largest = largest.max(block.size);
-            current = block.link;
+        for bin in 0..BIN_COUNT {
+            let mut current = self.bins[bin];
+            while current != 0 {
+                // SAFETY: `current` came from a free-list link or a bin head.
+                let block = unsafe { self.read_header(current) };
+                largest = largest.max(block.size());
+                current = block.link;
+            }
         }
         largest
     }
@@ -442,10 +486,10 @@ impl FreeListAllocator {
         link: usize,
     ) {
         let header = Header {
-            size,
+            size_state: size | (state & STATE_MASK),
             prev_size,
-            state,
             link,
+            prev_link: 0,
         };
         // SAFETY: guaranteed by the caller.
         unsafe { ptr::write(addr as *mut Header, header) };
@@ -471,7 +515,7 @@ impl FreeListAllocator {
     unsafe fn set_state(&self, addr: usize, state: usize) {
         // SAFETY: guaranteed by the caller.
         let mut header = unsafe { self.read_header(addr) };
-        header.state = state;
+        header.size_state = header.size() | (state & STATE_MASK);
         // SAFETY: guaranteed by the caller.
         unsafe { ptr::write(addr as *mut Header, header) };
     }
@@ -486,67 +530,90 @@ impl FreeListAllocator {
         unsafe { ptr::write(addr as *mut Header, header) };
     }
 
-    /// Remove `current` from the free list given its predecessor.
+    /// Read the previous-free-block link stored in the header.
     ///
     /// # Safety
-    /// `current` must be linked and `prev` must be its predecessor or zero.
-    unsafe fn unlink(&mut self, prev: usize, current: usize) {
-        // SAFETY: the caller guarantees that `current` is linked.
-        let next = unsafe { self.read_header(current) }.link;
-        if prev == 0 {
-            self.head = next;
-        } else {
-            // SAFETY: `prev` is a free-list header.
+    /// `addr` must be a free block header inside the arena.
+    unsafe fn read_free_prev(&self, addr: usize) -> usize {
+        if !self.valid_header(addr) {
+            return 0;
+        }
+        // SAFETY: `addr` is a valid header.
+        unsafe { self.read_header(addr) }.prev_link
+    }
+
+    /// Store the previous-free-block link in the header.
+    ///
+    /// # Safety
+    /// `addr` must be a free block header inside the arena.
+    unsafe fn write_free_prev(&self, addr: usize, prev: usize) {
+        if !self.valid_header(addr) {
+            return;
+        }
+        // SAFETY: `addr` is a valid header.
+        let mut header = unsafe { self.read_header(addr) };
+        header.prev_link = prev;
+        // SAFETY: `addr` is a valid header.
+        unsafe { ptr::write(addr as *mut Header, header) };
+    }
+
+    /// Remove one free block from its size bin in O(1).
+    ///
+    /// # Safety
+    /// `target` must be a linked free block header inside the arena.
+    unsafe fn unlink_node(&mut self, target: usize) {
+        // SAFETY: guaranteed by the caller.
+        let header = unsafe { self.read_header(target) };
+        if header.state() != STATE_FREE
+            || header.size() < MIN_BLOCK_SIZE
+            || header.size() % BLOCK_ALIGN != 0
+        {
+            return;
+        }
+        let bin = bin_for_size(header.size());
+        // SAFETY: guaranteed by the caller.
+        let prev = unsafe { self.read_free_prev(target) };
+        let next = header.link;
+        if prev != 0 {
+            // SAFETY: `prev` is a free-list header in the same bin.
             unsafe { self.set_link(prev, next) };
+        } else {
+            self.bins[bin] = next;
+        }
+        if next != 0 {
+            // SAFETY: `next` is a free-list header in the same bin.
+            unsafe { self.write_free_prev(next, prev) };
+        } else {
+            self.tails[bin] = prev;
+        }
+        // SAFETY: `target` is a linked free block.
+        unsafe {
+            self.set_link(target, 0);
+            self.write_free_prev(target, 0);
         }
     }
 
-    /// Remove `target` from the free list by address.
-    ///
-    /// # Safety
-    /// `target` must be linked in the free list.
-    unsafe fn unlink_addr(&mut self, target: usize) {
-        let mut prev = 0usize;
-        let mut current = self.head;
-        while current != 0 {
-            if current == target {
-                // SAFETY: `current` is a free-list node.
-                let next = unsafe { self.read_header(current) }.link;
-                if prev == 0 {
-                    self.head = next;
-                } else {
-                    // SAFETY: `prev` is a free-list header.
-                    unsafe { self.set_link(prev, next) };
-                }
-                return;
-            }
-            prev = current;
-            // SAFETY: `current` is a free-list node.
-            current = unsafe { self.read_header(current) }.link;
-        }
-    }
-
-    /// Insert a free block keeping the list sorted by address.
+    /// Append a free block to the tail of its size bin in O(1).
     ///
     /// # Safety
     /// `addr` must be a free header inside the arena and not linked yet.
     unsafe fn insert_free(&mut self, addr: usize) {
-        let mut prev = 0usize;
-        let mut current = self.head;
-        while current != 0 && current < addr {
-            prev = current;
-            // SAFETY: `current` is a free-list node.
-            current = unsafe { self.read_header(current) }.link;
+        // SAFETY: guaranteed by the caller.
+        let size = unsafe { self.read_header(addr) }.size();
+        let bin = bin_for_size(size);
+        let tail = self.tails[bin];
+        // SAFETY: `addr` is a valid free header.
+        unsafe {
+            self.set_link(addr, 0);
+            self.write_free_prev(addr, tail);
         }
-        // SAFETY: `addr` is a valid free header and `current` is the first
-        // node after it (or zero).
-        unsafe { self.set_link(addr, current) };
-        if prev == 0 {
-            self.head = addr;
+        if tail != 0 {
+            // SAFETY: `tail` is the previous bin tail.
+            unsafe { self.set_link(tail, addr) };
         } else {
-            // SAFETY: `prev` is a valid free-list header before `addr`.
-            unsafe { self.set_link(prev, addr) };
+            self.bins[bin] = addr;
         }
+        self.tails[bin] = addr;
     }
 }
 

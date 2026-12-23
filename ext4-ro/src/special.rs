@@ -72,6 +72,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 slot.copy_from_slice(&raw);
             }
         }
+        let generation = self.next_inode_generation(ino)?;
         let inode = Inode {
             ino,
             mode: mode_type | (options.mode & 0o7777),
@@ -85,7 +86,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             links_count: 1,
             blocks: 0,
             flags: 0,
-            generation: 0,
+            generation,
             file_acl: 0,
             block,
             extra_isize: self.new_extra_isize(),

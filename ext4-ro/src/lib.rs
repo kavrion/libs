@@ -262,6 +262,15 @@ pub struct Ext4<D> {
     /// so scanning a directory that spans many inodes does not allocate and
     /// copy one filesystem block per inode.
     pub(crate) inode_block: Option<(u64, Vec<u8>)>,
+    /// Contiguous physical blocks reserved for sequential appends.
+    pub(crate) append_reservations: Vec<AppendReservation>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AppendReservation {
+    pub(crate) ino: u32,
+    pub(crate) next: u64,
+    pub(crate) remaining: u32,
 }
 
 impl<D: BlockDevice> Ext4<D> {
@@ -289,6 +298,7 @@ impl<D: BlockDevice> Ext4<D> {
             raw_superblock: raw,
             gdt_raw,
             inode_block: None,
+            append_reservations: Vec::new(),
         })
     }
 

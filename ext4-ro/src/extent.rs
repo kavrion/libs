@@ -329,9 +329,7 @@ fn collect_node<S: BlockSource>(
         if child_header.entries > 0 && index.block != expected {
             return Err(Error::Corrupted);
         }
-        if child_header.depth == 0 {
-            leaves.push(child);
-        }
+        leaves.push(child);
     }
     Ok(())
 }
@@ -467,11 +465,17 @@ pub(crate) fn write_root_leaf(i_block: &mut [u8; 60], runs: &[ExtentRun]) -> Res
     Ok(())
 }
 
-/// Encode a depth-1 root node referencing leaf blocks.
+/// Encode the root index node referencing child metadata blocks.
 ///
-/// Each tuple is `(first logical block, leaf block)`.
-pub(crate) fn write_root_index(i_block: &mut [u8; 60], leaves: &[(u32, u64)]) -> Result<(), Error> {
-    if leaves.len() > ROOT_CAPACITY {
+/// Each tuple is `(first logical block, child block)` and `depth` is the
+/// header depth of this root node (1 for direct leaf children, 2+ for
+/// multi-level trees).
+pub(crate) fn write_root_index(
+    i_block: &mut [u8; 60],
+    leaves: &[(u32, u64)],
+    depth: u16,
+) -> Result<(), Error> {
+    if leaves.len() > ROOT_CAPACITY || depth == 0 || depth > MAX_DEPTH {
         return Err(Error::InvalidArgument);
     }
     i_block.fill(0);
@@ -479,7 +483,7 @@ pub(crate) fn write_root_index(i_block: &mut [u8; 60], leaves: &[(u32, u64)]) ->
         i_block,
         u16::try_from(leaves.len()).map_err(|_| Error::InvalidArgument)?,
         ROOT_CAPACITY as u16,
-        1,
+        depth,
     )?;
     for (index, (logical, leaf)) in leaves.iter().enumerate() {
         let offset = ExtentHeader::SIZE + index * ExtentIndex::SIZE;
@@ -490,6 +494,40 @@ pub(crate) fn write_root_index(i_block: &mut [u8; 60], leaves: &[(u32, u64)]) ->
         }
         put_u16(i_block, offset + 8, (*leaf >> 32) as u16)?;
         put_u16(i_block, offset + 10, 0)?;
+    }
+    Ok(())
+}
+
+/// Encode an interior index node in one filesystem block.
+pub(crate) fn write_index(
+    buffer: &mut [u8],
+    entries: &[(u32, u64)],
+    depth: u16,
+) -> Result<(), Error> {
+    let capacity = buffer
+        .len()
+        .checked_sub(ExtentHeader::SIZE)
+        .ok_or(Error::InvalidArgument)?
+        / ExtentIndex::SIZE;
+    if entries.len() > capacity || depth == 0 || depth > MAX_DEPTH {
+        return Err(Error::InvalidArgument);
+    }
+    buffer.fill(0);
+    write_header(
+        buffer,
+        u16::try_from(entries.len()).map_err(|_| Error::InvalidArgument)?,
+        u16::try_from(capacity).map_err(|_| Error::InvalidArgument)?,
+        depth,
+    )?;
+    for (index, (logical, child)) in entries.iter().enumerate() {
+        let offset = ExtentHeader::SIZE + index * ExtentIndex::SIZE;
+        put_u32(buffer, offset, *logical)?;
+        put_u32(buffer, offset + 4, *child as u32)?;
+        if *child > 0x0000_FFFF_FFFF_FFFF {
+            return Err(Error::OutOfBounds);
+        }
+        put_u16(buffer, offset + 8, (*child >> 32) as u16)?;
+        put_u16(buffer, offset + 10, 0)?;
     }
     Ok(())
 }

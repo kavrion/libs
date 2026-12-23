@@ -102,11 +102,10 @@ impl<D: WritableBlockDevice> Ext4<D> {
         // adjacent holes into a single allocator request.
         let mut new_runs: Vec<ExtentRun> = Vec::new();
         let mut hint = if offset >= old_size {
-            layout.runs.last().and_then(|last| {
-                (last.logical_end() == Some(first_logical))
-                    .then(|| last.physical.checked_add(u64::from(last.count())))
-                    .flatten()
-            })
+            layout
+                .runs
+                .last()
+                .and_then(|last| last.physical.checked_add(u64::from(last.count())))
         } else {
             None
         };
@@ -122,7 +121,8 @@ impl<D: WritableBlockDevice> Ext4<D> {
             }
             let count = u32::try_from(logical - start).map_err(|_| WriteError::FileTooLarge)?;
             let start_u32 = u32::try_from(start).map_err(|_| WriteError::FileTooLarge)?;
-            match self.allocate_data_runs_hinted(start_u32, count, false, hint) {
+            let allow_reservation = offset == old_size && old_size >= 1024 * 1024 && count <= 64;
+            match self.allocate_data_runs_append(ino, start_u32, count, allow_reservation, hint) {
                 Ok(runs) => {
                     if let Some(last) = runs.last() {
                         hint = last.physical.checked_add(u64::from(last.count()));

@@ -223,6 +223,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             }
         };
         let size = u64::try_from(data.len()).map_err(|_| WriteError::FileTooLarge)?;
+        let generation = self.next_inode_generation(ino)?;
         let inode = Inode {
             ino,
             mode: 0o100000 | (options.mode & 0o7777),
@@ -236,7 +237,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
             links_count: 1,
             blocks,
             flags: if extents { EXTENTS_FL } else { 0 },
-            generation: 0,
+            generation,
             file_acl: 0,
             block: built.block,
             extra_isize: self.new_extra_isize(),
