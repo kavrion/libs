@@ -180,6 +180,18 @@ impl<D: WritableBlockDevice> Ext4<D> {
         wanted & !3
     }
 
+    /// Pick a fresh generation for an inode number about to be reused.
+    ///
+    /// The previous generation is preserved in freed inode entries so every
+    /// reuse advances it and page-cache keys `(ino, generation)` never alias
+    /// an older deleted inode.
+    pub(crate) fn next_inode_generation(&mut self, ino: u32) -> Result<u32, Error> {
+        let raw = self.read_inode_raw(ino)?;
+        let previous = crate::le_u32(&raw, 100).unwrap_or(0);
+        let next = previous.wrapping_add(1);
+        Ok(if next == 0 { 1 } else { next })
+    }
+
     /// Encode and write a brand-new inode table entry.
     pub(crate) fn write_new_inode(&mut self, ino: u32, inode: &Inode) -> Result<(), Error> {
         let inode_size = self.superblock.inode_size() as usize;

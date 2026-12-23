@@ -16,8 +16,11 @@ pub const INLINE_DATA_FL: u32 = 0x1000_0000;
 pub const ENCRYPT_FL: u32 = 0x0000_0800;
 /// `i_flags`: `i_blocks` is counted in filesystem blocks, not 512-byte units.
 pub const HUGE_FILE_FL: u32 = 0x0004_0000;
-/// Maximum `i_block` payload of a fast symlink.
-pub const FAST_SYMLINK_MAX: u64 = 60;
+/// Maximum fast-symlink target length stored in `i_block`.
+///
+/// A 60-byte target does not fit the Linux/e2fsck fast-symlink layout and
+/// must use a data block instead.
+pub const FAST_SYMLINK_MAX: u64 = 59;
 
 /// On-disk file type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

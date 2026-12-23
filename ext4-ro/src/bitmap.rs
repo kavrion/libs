@@ -455,6 +455,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
     /// Free an inode number and clear its on-disk table entry.
     pub fn free_inode(&mut self, ino: u32) -> Result<(), WriteError> {
         self.ensure_write_supported()?;
+        let _ = self.release_append_reservation(ino);
         let first_ino = self.superblock.first_ino.max(11);
         if ino < first_ino || ino > self.superblock.inodes_count {
             return Err(Error::InvalidInode.into());
@@ -483,10 +484,15 @@ impl<D: WritableBlockDevice> Ext4<D> {
         let valid = (inodes_count - group_base).min(u64::from(per_group));
 
         let inode_size = self.superblock.inode_size() as usize;
+        let previous_generation = self
+            .read_inode_raw(ino)
+            .map(|raw| crate::le_u32(&raw, 100).unwrap_or(0))
+            .unwrap_or(0);
         let mut raw = crate::device::zeroed_vec(inode_size)?;
         // e2fsck interprets small `i_dtime` values as stale orphan-list
         // pointers ("low dtime"), so deleted inodes use the largest value.
         crate::put_u32(&mut raw, 20, u32::MAX)?;
+        crate::put_u32(&mut raw, 100, previous_generation)?;
         if raw.len() > 128 {
             crate::put_u16(&mut raw, 128, self.new_extra_isize())?;
         }

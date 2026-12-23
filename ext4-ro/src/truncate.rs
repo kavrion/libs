@@ -28,6 +28,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
     /// Change the length of a regular file by inode number.
     pub fn set_len(&mut self, ino: u32, size: u64, time: u32) -> Result<Inode, WriteError> {
         self.ensure_write_supported()?;
+        self.release_append_reservation(ino)?;
         let inode = self.inode(ino)?;
         if !inode.is_regular() {
             return Err(Error::NotAFile.into());

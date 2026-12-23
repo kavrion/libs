@@ -268,6 +268,94 @@ fn exhaustion_then_release_recovers_the_arena() {
 }
 
 #[test]
+fn size_bins_handle_many_small_allocations_and_frees() {
+    let mut allocator = allocator(256 * 1024);
+    let mut blocks: Vec<(NonNull<u8>, usize)> = Vec::new();
+    for index in 0..1024usize {
+        let size = 16 + (index % 8) * 16;
+        let ptr = allocator.alloc(size, 16).unwrap();
+        // SAFETY: `ptr` is a live allocation of `size` bytes.
+        unsafe { fill(ptr, size, index) };
+        blocks.push((ptr, size));
+    }
+
+    for (index, &(ptr, size)) in blocks.iter().enumerate() {
+        // SAFETY: every entry is a live allocation.
+        unsafe { check(ptr, size, index) };
+    }
+
+    for (index, &(ptr, _)) in blocks.iter().enumerate() {
+        if index % 2 == 0 {
+            // SAFETY: each even entry is freed exactly once.
+            unsafe { allocator.dealloc(ptr.as_ptr()) };
+        }
+    }
+    assert!(allocator.free_bytes() > 0);
+
+    let mut reclaimed = Vec::new();
+    for _ in 0..1024usize {
+        let ptr = allocator.alloc(16, 16).unwrap();
+        reclaimed.push(ptr);
+    }
+    for &ptr in &reclaimed {
+        // SAFETY: each pointer is a live allocation.
+        unsafe { allocator.dealloc(ptr.as_ptr()) };
+    }
+    for (index, &(ptr, size)) in blocks.iter().enumerate() {
+        if index % 2 == 1 {
+            // SAFETY: odd entries are still live allocations.
+            unsafe { check(ptr, size, index) };
+        }
+    }
+    for (index, &(ptr, _)) in blocks.iter().enumerate() {
+        if index % 2 == 1 {
+            // SAFETY: each odd entry is freed exactly once.
+            unsafe { allocator.dealloc(ptr.as_ptr()) };
+        }
+    }
+    assert_eq!(allocator.free_bytes(), allocator.arena_len());
+}
+
+#[test]
+fn randomized_alloc_free_stress_preserves_payloads_and_coalesces() {
+    let mut allocator = allocator(1024 * 1024);
+    let mut live: Vec<Option<(NonNull<u8>, usize, usize)>> = Vec::new();
+    let mut seed = 0x243f_6a88_85a3_08d3u64;
+    for step in 0..20_000usize {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let choice = (seed >> 33) as usize % 10;
+        if choice < 6 || live.is_empty() {
+            let size = (seed as usize % 2048) + 1;
+            let align = 1usize << ((seed >> 20) as usize % 13);
+            if let Some(ptr) = allocator.alloc(size, align) {
+                assert_eq!(ptr.as_ptr() as usize % align, 0);
+                // SAFETY: `ptr` is a live allocation of `size` bytes.
+                unsafe { fill(ptr, size, step) };
+                live.push(Some((ptr, size, step)));
+            }
+        } else {
+            let index = (seed as usize >> 8) % live.len();
+            if let Some((ptr, size, fill_index)) = live[index].take() {
+                // SAFETY: the slot is live until this dealloc.
+                unsafe { check(ptr, size, fill_index) };
+                // SAFETY: `ptr` is live and freed exactly once.
+                unsafe { allocator.dealloc(ptr.as_ptr()) };
+            }
+        }
+    }
+    for (ptr, size, fill_index) in live.into_iter().flatten() {
+        // SAFETY: every remaining slot is a live allocation.
+        unsafe { check(ptr, size, fill_index) };
+        // SAFETY: `ptr` is live and freed exactly once.
+        unsafe { allocator.dealloc(ptr.as_ptr()) };
+    }
+    assert_eq!(allocator.free_bytes(), allocator.arena_len());
+    assert_eq!(allocator.largest_free(), allocator.arena_len());
+}
+
+#[test]
 fn rejects_zero_size_invalid_alignment_and_huge_requests() {
     let mut uninitialized = FreeListAllocator::empty();
     assert!(uninitialized.alloc(1, 1).is_none());

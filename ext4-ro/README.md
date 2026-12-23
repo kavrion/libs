@@ -87,7 +87,7 @@ fs.write_file_data(empty.ino, b"hola\n", options.time)?;
 | `Ext4::create_file_at(parent_ino, name, options)` | Crea un fichero vacio en un directorio por inodo, sin resolver ruta |
 | `Ext4::create_file_with_data_at(parent_ino, name, options, data)` | Igual con datos iniciales |
 | `Ext4::write_file_data(ino, data, time)` | Escribe en un fichero nuevo aun vacio |
-| `Ext4::write_file_at(ino, offset, data, time)` | Escribe in-place por rango (solo bloques tocados; asigna huecos/cola y reconstruye el mapa solo si hace falta) |
+| `Ext4::write_file_at(ino, offset, data, time)` | Escribe in-place por rango (solo bloques tocados; asigna huecos/cola, reserva runs contiguos de 256 bloques para appends pequeños y reconstruye el mapa solo si hace falta) |
 | `Ext4::mkdir(path, options)` | Crea un directorio con `.` y `..`, actualiza enlaces del padre y `used_dirs` |
 | `Ext4::mkdir_at(parent_ino, name, options)` | Igual dentro de un directorio por inodo |
 | `Ext4::symlink(path, target, options)` | Symlink rapido (<=60 bytes) o lento con bloques |
@@ -113,6 +113,7 @@ fs.write_file_data(empty.ino, b"hola\n", options.time)?;
 | `Ext4::mknod_at` / `mknod` | Crea FIFO/char/block/socket/regular vacio; `i_block[0]` guarda el `dev_t` |
 | `Inode::device_number` / `encode_device` / `decode_device` | Numero de dispositivo ext4 en `i_block[0]` |
 | `Ext4::flush()` | Ejecuta `barrier()` en el dispositivo |
+| `Ext4::release_all_append_reservations()` | Libera bloques reservados sin mapear de appends secuenciales (lo llama el adaptador al desmontar) |
 | `Error` | Errores tipados del camino de lectura (`NotFound`, `Corrupted`, ...) |
 | `WriteError` | `Filesystem(Error)`, `NoSpace`, `AlreadyExists`, `FileTooLarge`, `NotEmpty`, `IsADirectory`, `TooManyLinks`, `InvalidRename` |
 
@@ -151,7 +152,7 @@ segundo).
 | `src/checksum.rs` | CRC32c, CRC16 y checksums de superbloque/GDT/inodo/bitmap/dir |
 | `src/bitmap.rs` | Reserva/liberacion de bloques e inodos con contabilidad |
 | `src/metadata.rs` | Write-back de superbloque, GDT, bitmaps, inodos y `used_dirs` |
-| `src/layout.rs` | Runs multi-extent, arbol de un nivel, commits y liberacion |
+| `src/layout.rs` | Runs multi-extent, arbol de extents multinivel, reservas de append, commits y liberacion |
 | `src/write.rs` | `CreateOptions`, creacion de ficheros y crecimiento de directorios |
 | `src/write_at.rs` | `write_file_at` in-place por inodo/rango y bloques parciales |
 | `src/mutate.rs` | `mkdir`, `symlink`, `hardlink`, `unlink`, `rmdir` |
@@ -231,10 +232,10 @@ Rechazado con error tipado:
   devuelve `WriteError::Filesystem(Error::UnsupportedFeature)`; los de
   profundidad 0 se convierten de forma segura a lineales. Tampoco se convierte
   un directorio lineal a htree ni se admiten xattrs `EA_INODE`.
-- Extents unwritten, arboles de extents con profundidad > 1 y ficheros legacy
+- Extents unwritten y ficheros legacy
   con doble/triple indirecto en las operaciones que deben reescribir su mapa
   (`UnsupportedFeature`).
-- Mas de 4 hojas de extent (mas de ~1360 runs en 4 KiB) o mas de
+- Arboles de extents por encima de `MAX_DEPTH` o mas de
   `12 + block_size/4` bloques legacy (`FileTooLarge`).
 - Falta de espacio (`NoSpace`) y nombres ya existentes (`AlreadyExists`), con
   rollback de las reservas y de la entrada de directorio.
@@ -361,6 +362,11 @@ verificacion de limpieza se omite.
 - Los contadores se actualizan con `checked_add`/`checked_sub` y los
   descriptores de 32 bytes rechazan valores que no caben.
 - Las asignaciones grandes usan `try_reserve` y devuelven `Error::NoMemory`.
+- Los appends pequeños (`<=64` bloques) a ficheros de mas de 1 MiB reservan
+  runs contiguos de 256 bloques por inodo; el adaptador del kernel libera las
+  reservas restantes al desmontar y la API expone `release_all_append_reservations`.
+- Los ficheros llevan generacion unica de inodo ademas del numero para que el
+  cache del kernel no reutilice paginas de un inodo borrado.
 - No se confia en el contenido de la imagen: features desconocidas, estado
   sucio y journal pendiente se rechazan en el montaje.
 - Las operaciones que reescriben un mapa construyen primero el arbol/indirecto

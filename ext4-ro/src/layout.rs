@@ -31,6 +31,117 @@ pub(crate) struct BuiltMap {
     pub new_metadata: Vec<u64>,
 }
 
+const APPEND_RESERVATION_BLOCKS: u32 = 256;
+
+impl<D: WritableBlockDevice> Ext4<D> {
+    pub(crate) fn release_append_reservation(&mut self, ino: u32) -> Result<(), WriteError> {
+        if let Some(index) = self
+            .append_reservations
+            .iter()
+            .position(|entry| entry.ino == ino)
+        {
+            let entry = self.append_reservations.remove(index);
+            self.free_blocks(entry.next, entry.remaining)?;
+        }
+        Ok(())
+    }
+
+    pub fn release_all_append_reservations(&mut self) -> Result<(), WriteError> {
+        let entries = core::mem::take(&mut self.append_reservations);
+        for entry in entries {
+            self.free_blocks(entry.next, entry.remaining)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn allocate_data_runs_append(
+        &mut self,
+        ino: u32,
+        mut logical: u32,
+        total: u32,
+        allow_reservation: bool,
+        mut hint: Option<u64>,
+    ) -> Result<Vec<ExtentRun>, WriteError> {
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        if !allow_reservation {
+            self.release_append_reservation(ino)?;
+            return self.allocate_data_runs_hinted(logical, total, false, hint);
+        }
+        let mut runs = Vec::new();
+        let mut remaining = total;
+        loop {
+            if let Some(index) = self
+                .append_reservations
+                .iter()
+                .position(|entry| entry.ino == ino)
+            {
+                let available = self.append_reservations[index].remaining;
+                if available > 0 {
+                    let take = remaining.min(available);
+                    let physical = self.append_reservations[index].next;
+                    runs.push(ExtentRun {
+                        logical,
+                        physical,
+                        len: u16::try_from(take).map_err(|_| WriteError::FileTooLarge)?,
+                    });
+                    self.append_reservations[index].next += u64::from(take);
+                    self.append_reservations[index].remaining -= take;
+                    if self.append_reservations[index].remaining == 0 {
+                        self.append_reservations.remove(index);
+                    }
+                    hint = Some(physical + u64::from(take));
+                    logical = logical.checked_add(take).ok_or(WriteError::FileTooLarge)?;
+                    remaining -= take;
+                    if remaining == 0 {
+                        return Ok(runs);
+                    }
+                    continue;
+                }
+                self.append_reservations.remove(index);
+            }
+            let mut chunk = remaining.max(APPEND_RESERVATION_BLOCKS);
+            let mut allocated = None;
+            while chunk >= remaining {
+                match self.allocate_blocks_near(hint, chunk) {
+                    Ok(first) => {
+                        allocated = Some((first, chunk));
+                        break;
+                    }
+                    Err(WriteError::NoSpace) if chunk > remaining => {
+                        chunk /= 2;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some((first, chunk)) = allocated else {
+                self.release_append_reservation(ino)?;
+                let fallback = self.allocate_data_runs_hinted(logical, remaining, false, hint)?;
+                runs.extend(fallback);
+                return Ok(runs);
+            };
+            runs.push(ExtentRun {
+                logical,
+                physical: first,
+                len: u16::try_from(remaining).map_err(|_| WriteError::FileTooLarge)?,
+            });
+            let leftover = chunk - remaining;
+            if leftover > 0 {
+                self.append_reservations
+                    .try_reserve(1)
+                    .map_err(|_| WriteError::Filesystem(Error::NoMemory))?;
+                self.append_reservations.push(crate::AppendReservation {
+                    ino,
+                    next: first + u64::from(remaining),
+                    remaining: leftover,
+                });
+            }
+            return Ok(runs);
+        }
+    }
+}
+
 impl<D: WritableBlockDevice> Ext4<D> {
     /// Free a list of metadata blocks, ignoring individual failures.
     pub(crate) fn release_blocks_quiet(&mut self, blocks: &[u64]) {
@@ -357,7 +468,7 @@ impl<D: WritableBlockDevice> Ext4<D> {
 
     fn build_extent_map(&mut self, runs: &[ExtentRun]) -> Result<BuiltMap, WriteError> {
         let block_size = self.block_size as usize;
-        let per_leaf = block_size
+        let per_node = block_size
             .checked_sub(ExtentHeader::SIZE)
             .ok_or(Error::Corrupted)?
             / Extent::SIZE;
@@ -370,13 +481,10 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 new_metadata: Vec::new(),
             });
         }
-        let leaf_count = runs.len().div_ceil(per_leaf);
-        if leaf_count > ROOT_CAPACITY {
-            return Err(WriteError::FileTooLarge);
-        }
+
         let mut new_metadata: Vec<u64> = Vec::new();
-        let mut indexes: Vec<(u32, u64)> = Vec::new();
-        for chunk in runs.chunks(per_leaf) {
+        let mut level: Vec<(u32, u64)> = Vec::new();
+        for chunk in runs.chunks(per_node) {
             let block = match self.allocate_block() {
                 Ok(block) => block,
                 Err(error) => {
@@ -403,10 +511,52 @@ impl<D: WritableBlockDevice> Ext4<D> {
                 return Err(error.into());
             }
             let first_logical = chunk.first().map(|run| run.logical).unwrap_or(0);
-            indexes.push((first_logical, block));
+            level.push((first_logical, block));
             new_metadata.push(block);
         }
-        if let Err(error) = extent::write_root_index(&mut root, &indexes) {
+
+        let mut child_depth = 0u16;
+        while level.len() > ROOT_CAPACITY {
+            if child_depth + 2 > extent::MAX_DEPTH {
+                self.release_blocks_quiet(&new_metadata);
+                return Err(WriteError::FileTooLarge);
+            }
+            let depth = child_depth + 1;
+            let mut parents: Vec<(u32, u64)> = Vec::new();
+            for chunk in level.chunks(per_node) {
+                let block = match self.allocate_block() {
+                    Ok(block) => block,
+                    Err(error) => {
+                        self.release_blocks_quiet(&new_metadata);
+                        return Err(error);
+                    }
+                };
+                let mut buffer = match zeroed_vec(block_size) {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        let _ = self.free_block(block);
+                        self.release_blocks_quiet(&new_metadata);
+                        return Err(error.into());
+                    }
+                };
+                if let Err(error) = extent::write_index(&mut buffer, chunk, depth) {
+                    let _ = self.free_block(block);
+                    self.release_blocks_quiet(&new_metadata);
+                    return Err(error.into());
+                }
+                if let Err(error) = self.write_fs_block(block, &buffer) {
+                    let _ = self.free_block(block);
+                    self.release_blocks_quiet(&new_metadata);
+                    return Err(error.into());
+                }
+                parents.push((chunk.first().map(|entry| entry.0).unwrap_or(0), block));
+                new_metadata.push(block);
+            }
+            level = parents;
+            child_depth += 1;
+        }
+
+        if let Err(error) = extent::write_root_index(&mut root, &level, child_depth + 1) {
             self.release_blocks_quiet(&new_metadata);
             return Err(error.into());
         }

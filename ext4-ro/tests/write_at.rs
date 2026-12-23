@@ -141,3 +141,90 @@ fn legacy_mapped_files_support_in_place_writes() {
     drop(filesystem);
     check_image(legacy);
 }
+
+#[test]
+fn sequential_appends_reserve_and_release_contiguous_blocks() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let mut filesystem = Ext4::mount(FileDevice::open(&fixture.image, 512)).unwrap();
+    let mut expected = pattern(1024 * 1024 + 333, 11);
+    let inode = filesystem
+        .create_file_with_data("/reserved.bin", &options(), &expected)
+        .unwrap();
+    let free_after_create = filesystem.superblock().free_blocks_count();
+    let chunk = pattern(4096, 23);
+    for _ in 0..300 {
+        let updated = filesystem
+            .write_file_at(inode.ino, expected.len() as u64, &chunk, 1_700_000_500)
+            .unwrap();
+        expected.extend_from_slice(&chunk);
+        assert_eq!(updated.size, expected.len() as u64);
+    }
+    let free_before_release = filesystem.superblock().free_blocks_count();
+    filesystem.release_all_append_reservations().unwrap();
+    let free_after_release = filesystem.superblock().free_blocks_count();
+    assert_eq!(free_after_release, free_after_create - 300);
+    assert!(free_before_release < free_after_release);
+    filesystem.flush().unwrap();
+    assert_eq!(filesystem.read_file("/reserved.bin").unwrap(), expected);
+    drop(filesystem);
+    check_image(&fixture.image);
+    let mut read_only = Ext4::mount(FileDevice::open(&fixture.image, 512)).unwrap();
+    assert_eq!(read_only.read_file("/reserved.bin").unwrap(), expected);
+}
+
+#[test]
+fn interleaved_appends_keep_per_inode_reservations_separate() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let mut filesystem = Ext4::mount(FileDevice::open(&fixture.image, 512)).unwrap();
+    let initial = pattern(1024 * 1024 + 17, 31);
+    let first = filesystem
+        .create_file_with_data("/interleave-a.bin", &options(), &initial)
+        .unwrap();
+    let second = filesystem
+        .create_file_with_data("/interleave-b.bin", &options(), &initial)
+        .unwrap();
+    let free_after_create = filesystem.superblock().free_blocks_count();
+    let mut expected_a = initial.clone();
+    let mut expected_b = initial.clone();
+    for index in 0..200u8 {
+        let chunk_a = pattern(4096, index.wrapping_mul(3));
+        let chunk_b = pattern(4096, index.wrapping_mul(7).wrapping_add(1));
+        filesystem
+            .write_file_at(first.ino, expected_a.len() as u64, &chunk_a, 1_700_000_600)
+            .unwrap();
+        expected_a.extend_from_slice(&chunk_a);
+        filesystem
+            .write_file_at(second.ino, expected_b.len() as u64, &chunk_b, 1_700_000_601)
+            .unwrap();
+        expected_b.extend_from_slice(&chunk_b);
+    }
+    filesystem.release_all_append_reservations().unwrap();
+    assert_eq!(
+        filesystem.superblock().free_blocks_count(),
+        free_after_create - 400
+    );
+    filesystem.flush().unwrap();
+    assert_eq!(
+        filesystem.read_file("/interleave-a.bin").unwrap(),
+        expected_a
+    );
+    assert_eq!(
+        filesystem.read_file("/interleave-b.bin").unwrap(),
+        expected_b
+    );
+    drop(filesystem);
+    check_image(&fixture.image);
+    let mut read_only = Ext4::mount(FileDevice::open(&fixture.image, 512)).unwrap();
+    assert_eq!(
+        read_only.read_file("/interleave-a.bin").unwrap(),
+        expected_a
+    );
+    assert_eq!(
+        read_only.read_file("/interleave-b.bin").unwrap(),
+        expected_b
+    );
+}
