@@ -6,15 +6,16 @@ el alcance, las capas, las pruebas y los próximos pasos.
 
 ## 1. Alcance
 
-`kernel-libs` agrupa lógica pura que el resto de kernel necesita pero que no puede
-vivir en `kernel-abi` (contrato) ni en `kernel-core` (privilegios). El crate es
+`kernel-libs` agrupa lógica pura que el resto de kernel necesita pero que no
+puede vivir en `kavrion-abi` (contrato) ni en `kernel-core` (privilegios). El
+crate es
 `#![no_std]` fuera de tests, usa `alloc` para las estructuras dinámicas y no
 contiene `unsafe`.
 
 ## 7. Dependencias y capas
 
-`kernel-libs` no depende de ningún crate, ni siquiera `kernel-abi`; el cargador y el
-shell adaptan sus tipos. El crate puede compilarse para `x86_64-unknown-none`
+`kernel-libs` no depende de ningún crate, ni siquiera `kavrion-abi`; el cargador
+y el shell adaptan sus tipos. El crate puede compilarse para `x86_64-unknown-none`
 con `alloc`.
 
 ## 8. Pruebas
@@ -52,7 +53,7 @@ Cobertura actual: 61 tests de host (15 PE, 14 cpio, 16 ELF, 9 terminal,
 ## 9. Próximos pasos
 
 1. Mantener la integración ya operativa de `CpioArchive` en el cargador de
-   initramfs de `kernel` (`rdinit`, `CpioFs` y `execve`).
+   initramfs (`rdinit`, `CpioFs` y `execve`).
 2. Reconstruir hardlinks por `(dev, ino)` y añadir helpers para nodos de
    dispositivo usando `devmajor`/`devminor`/`rdev*`.
 3. Añadir `CUP`/`ED`/`EL` para un emulador más completo.
@@ -60,7 +61,8 @@ Cobertura actual: 61 tests de host (15 PE, 14 cpio, 16 ELF, 9 terminal,
 5. Modelar celdas con atributos por celda (hoy los atributos son globales).
 6. Validar `PT_INTERP`, `PT_TLS` y las diferencias de `ET_DYN`.
 7. Mantener la integración ya operativa de `load_segments` con el mapeo de
-   páginas de `kernel` (`exec/mod.rs`, `user.rs`) y con el shell.
+   páginas (`repos/services/src/exec/mod.rs`, `repos/services/src/user.rs`) y
+   con el shell.
 8. Añadir al parser PE la lectura de la tabla de strings COFF si algún día
    hace falta un nombre de sección lógico mayor de ocho bytes; hoy el contrato
    KBI fija `.kavrion`.

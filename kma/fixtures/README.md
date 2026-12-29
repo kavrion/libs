@@ -7,7 +7,7 @@ KMA-M0. Es un ELF64 `ET_REL` de x86_64 que pasa el parser de `repos/libs/kma` y 
 - `.kma.signature` de 80 B (Ed25519 real sobre el digest canónico);
 - `.text`, `.rodata`, `.data` y `.bss`;
 - un único símbolo global `kma_module` de 40 B con el layout `KmaModule`
-  descrito en `kernel-core/docs/tecnica/05-kma-m0.md`;
+  descrito en `repos/core/docs/tecnica/05-kma-m0.md`;
 - tres relocaciones `R_X86_64_64` locales en `.data` (init, exit y nombre);
 - cero imports.
 
@@ -41,7 +41,7 @@ struct kma_module {
 ```
 
 `init` ignora el contexto y devuelve `0x4b4d41` (magia KMA-M0); `exit` no hace
-nada. El cargador del kernel (`kernel-core/src/kma/mod.rs`) mapea las secciones en
+nada. El cargador del kernel (`repos/core/src/kma/mod.rs`) mapea las secciones en
 una ventana propia, aplica las relocaciones, pasa a W^X, llama a `init`, exige
 la magia, llama a `exit` y libera la ventana.
 

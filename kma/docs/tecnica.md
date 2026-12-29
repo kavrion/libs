@@ -151,7 +151,7 @@ Implementa `Display` y `core::error::Error`.
 
 ## 8. Cargador y fixture
 
-`kernel-core/src/kma/` consume este crate: `kma_image.rs` planifica la imagen
+`repos/core/src/kma/` consume este crate: `repos/core/src/kma_image.rs` planifica la imagen
 y `loader.rs`/`manager.rs` completan el camino de ejecución (el camino de
 arranque es `run` one-shot; `KmaManager` implementa el lifecycle M3 con slots
 independientes, descarga, cuotas, rollback e instrumentación). El camino
@@ -183,7 +183,7 @@ layout de páginas que usa el cargador.
   hardware; el lifecycle, cuotas y teardown de `KmaManager` ya están probados
   en host.
 - Ampliar la superficie real de exports/servicios (`kma_log`/alloc/DMA);
-  `KmaManager`, stats/eventos ya están integrados en `kernel-core/src/kma/` y
-  `kernel/src/kma.rs`.
+  `KmaManager`, stats/eventos ya están integrados en `repos/core/src/kma/` y
+  `repos/services/src/kma.rs`.
 - Fuzzing con cobertura (`cargo-fuzz`/AFL); el crate ya incluye fuzzing
-  determinista de host en `tests/mutations.rs` y `kernel-core/src/kma/tests/fuzz.rs`.
+  determinista de host en `tests/mutations.rs` y `repos/core/src/kma/tests/fuzz.rs`.

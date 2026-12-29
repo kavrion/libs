@@ -14,7 +14,7 @@ Referencias externas:
   — cargador KMA-M0 y contrato del descriptor.
 - [`../../../core/docs/tecnica/06-kma-m3.md`](../../../core/docs/tecnica/06-kma-m3.md)
   — lifecycle `KmaManager`, cuotas, instrumentación y fuzzing.
-- [`../../../kernel/docs/tecnica/01-arranque-y-abi.md`](../../../kernel/docs/tecnica/01-arranque-y-abi.md)
+- [`repos/kernel/docs/tecnica/01-arranque-y-abi.md`](../../../kernel/docs/tecnica/01-arranque-y-abi.md)
   — integración de KMA en el arranque.
 - [`../../../../docs/estructura.md`](../../../../docs/estructura.md) — estándares,
   organización y criterios del workspace.

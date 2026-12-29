@@ -31,8 +31,8 @@ Proporcionar la lógica compartida que no necesita privilegios ni hardware:
 
 ## Capa
 
-Biblioteca de apoyo, por encima de `kernel-abi` conceptualmente pero sin depender
-de ella. No toca hardware, no hace syscalls y no contiene estado global.
+Biblioteca de apoyo, por encima de `kavrion-abi` conceptualmente pero sin
+depender de ella. No toca hardware, no hace syscalls y no contiene estado global.
 
 ## Dependencias
 
