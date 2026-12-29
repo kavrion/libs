@@ -170,18 +170,18 @@ Comandos de integración, desde la raíz del workspace y con la imagen generada
 antes con `cargo xtask image`:
 
 ```bash
-bash repos/kernel-tests/userland/build.sh
-./repos/kernel-tests/qemu/boot-smoke.sh esp
-./repos/kernel-tests/qemu/build-kbi.sh esp/EFI/BOOT/BOOTX64.EFI \
-  repos/kernel-tests/userland/build/initramfs.cpio /tmp/kbi.efi
+bash repos/tests/userland/build.sh
+./repos/tests/qemu/boot-smoke.sh esp
+./repos/tests/qemu/build-kbi.sh esp/EFI/BOOT/BOOTX64.EFI \
+  repos/tests/userland/build/initramfs.cpio /tmp/kbi.efi
 mkdir -p /tmp/kbi-esp/EFI/BOOT
 cp /tmp/kbi.efi /tmp/kbi-esp/EFI/BOOT/BOOTX64.EFI
-./repos/kernel-tests/qemu/boot-smoke.sh /tmp/kbi-esp   # solo el KBI, sin cpio externo
-python3 repos/kernel-tests/qemu/interactive-smoke.py esp
-python3 repos/kernel-tests/qemu/ash-smoke.py esp
-python3 repos/kernel-tests/qemu/bash-smoke.py esp
-python3 repos/kernel-tests/qemu/dyn-smoke.py esp
-python3 repos/kernel-tests/qemu/filemap-smoke.py esp
+./repos/tests/qemu/boot-smoke.sh /tmp/kbi-esp   # solo el KBI, sin cpio externo
+python3 repos/tests/qemu/interactive-smoke.py esp
+python3 repos/tests/qemu/ash-smoke.py esp
+python3 repos/tests/qemu/bash-smoke.py esp
+python3 repos/tests/qemu/dyn-smoke.py esp
+python3 repos/tests/qemu/filemap-smoke.py esp
 ```
 
 Los smokes de busybox/bash se saltan si falta el fixture correspondiente. Este

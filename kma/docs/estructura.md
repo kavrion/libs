@@ -1,10 +1,10 @@
 # kma — estructura
 
-Subcrate del workspace raíz dentro de `repos/kernel-libs/kma`. Sin dependencias de
+Subcrate del workspace raíz dentro de `repos/libs/kma`. Sin dependencias de
 `kernel`, `kernel-core`, hardware ni crates externos.
 
 ```text
-repos/kernel-libs/kma/
+repos/libs/kma/
 ├── Cargo.toml
 ├── README.md
 ├── docs/
@@ -89,7 +89,7 @@ repos/kernel-libs/kma/
 
 ## Integración actual
 
-El subcrate ya vive en `repos/kernel-libs/kma` y lo consume
+El subcrate ya vive en `repos/libs/kma` y lo consume
 `kernel-core/src/kma/` (`loader.rs`, `manager.rs` y `kma_image.rs`) en el
 arranque, sin duplicar el parser. La tooling `kma-sign`/`kavrion-module`
 reutiliza los structs `KmaMetaHeader`, `KmaDepEntry` y `KmaParamEntry` para

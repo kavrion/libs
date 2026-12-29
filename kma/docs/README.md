@@ -10,9 +10,9 @@
 
 Referencias externas:
 
-- [`../../../kernel-core/docs/tecnica/05-kma-m0.md`](../../../kernel-core/docs/tecnica/05-kma-m0.md)
+- [`../../../core/docs/tecnica/05-kma-m0.md`](../../../core/docs/tecnica/05-kma-m0.md)
   — cargador KMA-M0 y contrato del descriptor.
-- [`../../../kernel-core/docs/tecnica/06-kma-m3.md`](../../../kernel-core/docs/tecnica/06-kma-m3.md)
+- [`../../../core/docs/tecnica/06-kma-m3.md`](../../../core/docs/tecnica/06-kma-m3.md)
   — lifecycle `KmaManager`, cuotas, instrumentación y fuzzing.
 - [`../../../kernel/docs/tecnica/01-arranque-y-abi.md`](../../../kernel/docs/tecnica/01-arranque-y-abi.md)
   — integración de KMA en el arranque.
