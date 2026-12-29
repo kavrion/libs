@@ -4,13 +4,13 @@
 
 **Licencia:** `GPL-3.0-or-later OR LicenseRef-Kavrion-Commercial`
 
-Subcrate del workspace dentro de `repos/kernel-libs/kma`, `no_std` + `alloc`,
+Subcrate del workspace dentro de `repos/libs/kma`, `no_std` + `alloc`,
 sin dependencias externas, que implementa la parte host-testeable de KMA:
 formato `.kmod`, parseo ELF64 `ET_REL`, metadatos `.kma.meta`, envoltorio
 `.kma.signature`, tabla de símbolos y relocaciones con resolución simulada de
 imports. El contrato del cargador y del lifecycle está en
-[`kernel-core/docs/tecnica/05-kma-m0.md`](../../kernel-core/docs/tecnica/05-kma-m0.md)
-y [`kernel-core/docs/tecnica/06-kma-m3.md`](../../kernel-core/docs/tecnica/06-kma-m3.md).
+[`kernel-core/docs/tecnica/05-kma-m0.md`](../../core/docs/tecnica/05-kma-m0.md)
+y [`kernel-core/docs/tecnica/06-kma-m3.md`](../../core/docs/tecnica/06-kma-m3.md).
 
 Incluye los primitivos de firma Ed25519, digest canónico y keyring; la carga
 real vive en `kernel-core/src/kma/` y `kernel-core/src/kma_image.rs` (ventana
@@ -202,7 +202,7 @@ regenera con `fixtures/regenerate.sh` (requiere `cc`, `objcopy` y `python3`) y
 
 ```sh
 cargo test -p kma --test fixture --offline
-./repos/kernel-libs/kma/fixtures/regenerate.sh
+./repos/libs/kma/fixtures/regenerate.sh
 ```
 
 ## Cargador

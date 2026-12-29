@@ -1,7 +1,7 @@
 # Fixtures KMA-M1
 
 `demo.kmod` es el módulo de demostración que el kernel embebe para el smoke
-KMA-M0. Es un ELF64 `ET_REL` de x86_64 que pasa el parser de `repos/kernel-libs/kma` y tiene:
+KMA-M0. Es un ELF64 `ET_REL` de x86_64 que pasa el parser de `repos/libs/kma` y tiene:
 
 - `.kma.meta` v1 con ABI 1.0, nombre `kma-demo` y `vermagic = 0x4b4d4130`;
 - `.kma.signature` de 80 B (Ed25519 real sobre el digest canónico);
@@ -14,7 +14,7 @@ KMA-M0. Es un ELF64 `ET_REL` de x86_64 que pasa el parser de `repos/kernel-libs/
 ## Regenerar
 
 ```sh
-./repos/kernel-libs/kma/fixtures/regenerate.sh
+./repos/libs/kma/fixtures/regenerate.sh
 ```
 
 Requiere `cc`, `objcopy` y `python3`. El script compila con

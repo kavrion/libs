@@ -82,7 +82,7 @@ durante el arranque (sección mapeada + `Vec`): con el heap de 512 MiB del stub
 evitar la copia.
 
 El comando de construcción recomendado (equivalente a
-`repos/kernel-tests/qemu/build-kbi.sh`) es:
+`repos/tests/qemu/build-kbi.sh`) es:
 
 ```sh
 objcopy \

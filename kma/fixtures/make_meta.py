@@ -3,7 +3,7 @@
 
 The layout is the v1 header documented in
 `kernel-meta/docs/24-abi-modulos-kavrion.md` (100 bytes, little-endian) and in
-`repos/kernel-libs/kma/README.md`. This is an M0 development fixture: the signature is a
+`repos/libs/kma/README.md`. This is an M0 development fixture: the signature is a
 dummy envelope and no cryptography is performed. KMA-M1 replaces this helper
 with the real `kavrion-module` tooling.
 

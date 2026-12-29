@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regenerate the KMA-M0 demo fixture (`demo.kmod`) from `demo.c`.
 #
-# The fixture is a small ELF64 ET_REL object that passes the `repos/kernel-libs/kma` parser
+# The fixture is a small ELF64 ET_REL object that passes the `repos/libs/kma` parser
 # and is embedded by the kernel for the KMA-M0 QEMU smoke. Run this script when
 # `demo.c`, `make_meta.py` or the ABI constants change; commit the regenerated
 # binary together with the source.
