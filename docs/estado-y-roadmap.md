@@ -37,11 +37,12 @@ sección quedan limitados a los ocho bytes del campo PE. El contrato KBI usa
 ## Próximos pasos
 
 - Mantener la integración ya operativa de `CpioArchive` en el cargador de
-  initramfs de `kernel` (`CpioFs`, `execve`) y validar cambios con los smokes.
+  initramfs (`CpioFs`, `execve`) y validar cambios con los smokes.
 - Reconstruir hardlinks por `(dev, ino)` y añadir helpers para nodos de
   dispositivo (`devmajor`/`devminor`/`rdev*`).
 - Cursor addressing y borrado de pantalla/línea (`ESC [ ... H/J/K`).
 - Colores indexados (256) y secuencias `38;5;n` / `38;2;r;g;b`.
 - Validación de `PT_INTERP`/`PT_TLS` y de `e_entry` para `ET_DYN`.
 - Mantener la integración ya operativa de `load_segments` con el mapeo de
-  páginas del cargador de `kernel` (`exec/mod.rs`, `user.rs`).
+  páginas del cargador (`repos/services/src/exec/mod.rs`,
+  `repos/services/src/user.rs`).

@@ -113,13 +113,13 @@ hace al añadir responsabilidades, según el estándar del workspace.
   límite blando); se ejecutan con `cargo test -p kernel-libs --offline`.
 - Cobertura actual: 61 tests (15 PE, 14 cpio, 16 ELF, 9 terminal, 7 texto).
 - Tests de integración con el kernel (cargador de initramfs, `execve`, mapeo de
-  páginas): en el crate que integra y en `kernel-tests`, no aquí.
+  páginas): en el crate que integra y en `repos/tests`, no aquí.
 - No hay carpeta `tests/` ni tests de guest en este repo. Si añades un test de
   integración que necesite kernel o hardware, no pertenece a `kernel-libs`.
 
 ## 5. Qué no debe entrar
 
-- Código que dependa de `kernel`, `kernel-core`, `kernel-abi` o del hardware.
+- Código que dependa de `kernel`, `kernel-core`, `kavrion-abi` o del hardware.
 - `unsafe`, FFI, ensamblador o acceso directo a registros.
 - Crates externos de cualquier tipo; el crate debe compilar aislado.
 - `std` fuera de `#[cfg(test)]`; la librería es `no_std` con `alloc`.
@@ -136,5 +136,5 @@ hace al añadir responsabilidades, según el estándar del workspace.
 | `target/` | `cargo build`/`cargo test` | Ignorado por `.gitignore`. |
 
 El crate no genera imágenes, binarios ni fixtures. Si un cambio necesita un
-artefacto de prueba, debe vivir en el repo que lo consume (`kernel-tests`), no
+artefacto de prueba, debe vivir en el repo que lo consume (`repos/tests`), no
 en `kernel-libs`.

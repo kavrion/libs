@@ -9,11 +9,11 @@ sin dependencias externas, que implementa la parte host-testeable de KMA:
 formato `.kmod`, parseo ELF64 `ET_REL`, metadatos `.kma.meta`, envoltorio
 `.kma.signature`, tabla de símbolos y relocaciones con resolución simulada de
 imports. El contrato del cargador y del lifecycle está en
-[`kernel-core/docs/tecnica/05-kma-m0.md`](../../core/docs/tecnica/05-kma-m0.md)
-y [`kernel-core/docs/tecnica/06-kma-m3.md`](../../core/docs/tecnica/06-kma-m3.md).
+[`repos/core/docs/tecnica/05-kma-m0.md`](../../core/docs/tecnica/05-kma-m0.md)
+y [`repos/core/docs/tecnica/06-kma-m3.md`](../../core/docs/tecnica/06-kma-m3.md).
 
 Incluye los primitivos de firma Ed25519, digest canónico y keyring; la carga
-real vive en `kernel-core/src/kma/` y `kernel-core/src/kma_image.rs` (ventana
+real vive en `repos/core/src/kma/` y `repos/core/src/kma_image.rs` (ventana
 W^X, relocaciones, `init`/`exit`, lifecycle M3 con `KmaManager`, cuotas y
 teardown), que consume este crate sin duplicar el parser. La documentación de
 `kernel-core` describe M0-M3 y los límites SMP/hardware pendientes.
@@ -28,9 +28,9 @@ teardown), que consume este crate sin duplicar el parser. La documentación de
 | `.symtab` + `SHT_RELA` | implementado, whitelist y rangos |
 | Resolución simulada de imports | implementada contra tabla del llamador |
 | Firma Ed25519 | implementada (`crypto::ed25519`, firma y verificación) |
-| Cargador M0/M1/M2, mapeo W^X, `init`/`exit` | implementado en `kernel-core/src/kma/` y `src/kma_image.rs` |
-| Lifecycle M3, cuotas, stats/eventos, teardown | implementado en `kernel-core/src/kma/` y probado en host; SMP real pendiente |
-| Fuzzing determinista de host | `tests/mutations.rs` y `kernel-core/src/kma/tests/fuzz.rs` (sin crates externos) |
+| Cargador M0/M1/M2, mapeo W^X, `init`/`exit` | implementado en `repos/core/src/kma/` y `repos/core/src/kma_image.rs` |
+| Lifecycle M3, cuotas, stats/eventos, teardown | implementado en `repos/core/src/kma/` y probado en host; SMP real pendiente |
+| Fuzzing determinista de host | `tests/mutations.rs` y `repos/core/src/kma/tests/fuzz.rs` (sin crates externos) |
 | Fixture `kma-demo` | `fixtures/demo.kmod`, regenerable y testeado |
 
 ## Garantías
@@ -207,8 +207,8 @@ cargo test -p kma --test fixture --offline
 
 ## Cargador
 
-`kernel-core/src/kma/` y `kernel-core/src/kma_image.rs` implementan el
-contrato descrito en `kernel-core/docs/tecnica/05-kma-m0.md` y
+`repos/core/src/kma/` y `repos/core/src/kma_image.rs` implementan el
+contrato descrito en `repos/core/docs/tecnica/05-kma-m0.md` y
 `06-kma-m3.md` (el camino de arranque `run` conserva el alcance one-shot;
 `KmaManager` implementa M3):
 
@@ -238,10 +238,10 @@ El fixture demuestra el camino completo en QEMU/OVMF con `kma-smoke.py`.
    mocks de host.
 2. **Integración**: ampliar la tabla de exports (`kma_log`/alloc/DMA) y
    servicios versionados; `KmaManager`, stats/eventos y el consumo de este
-   subcrate ya están integrados en `kernel-core/src/kma/` y
-   `kernel/src/kma.rs`.
+   subcrate ya están integrados en `repos/core/src/kma/` y
+   `repos/services/src/kma.rs`.
 3. **Tooling**: `kavrion-module build/inspect/dep/sign` completo y reproducible
    más allá de `cargo xtask kma-sign`.
 4. **Fuzzing formal**: campaña con cobertura (`cargo-fuzz`/AFL) y pruebas de
    módulos malformados en QEMU/hardware; el fuzzing determinista de host ya
-   está en `tests/mutations.rs` y `kernel-core/src/kma/tests/fuzz.rs`.
+   está en `tests/mutations.rs` y `repos/core/src/kma/tests/fuzz.rs`.

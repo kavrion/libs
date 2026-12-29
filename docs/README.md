@@ -60,10 +60,10 @@ sin estado global.
 | ¿Qué error devuelve un cpio truncado o mal alineado? | [`tecnica/01-cpio.md`](tecnica/01-cpio.md) §4.5 | [`../src/cpio.rs`](../src/cpio.rs) (`CpioError`) | `rejects_truncated_header`, `rejects_truncated_name_and_data`, `rejects_bad_alignment_padding` |
 | ¿Cómo valido un ELF antes de mapear páginas? | [`tecnica/02-elf.md`](tecnica/02-elf.md) §2.3 | [`../src/elf.rs`](../src/elf.rs) (`validate`, `validate_image`) | `parses_and_validates_synthetic_exec`, `rejects_segment_outside_file`, `rejects_unmapped_entry` |
 | ¿Cómo cargo los `PT_LOAD` y pongo a cero el `.bss`? | [`tecnica/02-elf.md`](tecnica/02-elf.md) §2.4 | [`../src/elf.rs`](../src/elf.rs) (`SegmentSink`, `load_segments`) | `loads_two_segments_and_zeroes_bss` |
-| ¿Se soportan `ET_DYN` y `PT_INTERP`? | [`tecnica/02-elf.md`](tecnica/02-elf.md) §2.1 y §2.4 | [`../src/elf.rs`](../src/elf.rs); el bias e intérprete viven en `kernel/src/dynamic/mod.rs` | `loads_et_dyn_images`, `rejects_non_executable_type` |
+| ¿Se soportan `ET_DYN` y `PT_INTERP`? | [`tecnica/02-elf.md`](tecnica/02-elf.md) §2.1 y §2.4 | [`../src/elf.rs`](../src/elf.rs); el bias e intérprete viven en `repos/services/src/dynamic/mod.rs` | `loads_et_dyn_images`, `rejects_non_executable_type` |
 | ¿Cómo encuentro `.kavrion` en el PE cargado? | [`tecnica/03-pe-kbi.md`](tecnica/03-pe-kbi.md) §6.2 | [`../src/pe.rs`](../src/pe.rs) (`PeImage::parse`, `find_section`) | `parses_pe32_plus_and_finds_embedded_section`, `parses_pe32_images` |
 | ¿Qué valida el parser PE antes de devolver un rango? | [`tecnica/03-pe-kbi.md`](tecnica/03-pe-kbi.md) §6.3 | [`../src/pe.rs`](../src/pe.rs) (`PeError`, `SectionRange`) | `rejects_truncated_optional_header_and_section_table`, `rejects_section_outside_image`, `rejects_section_past_size_of_image` |
-| ¿Cómo se resuelven symlinks del cpio en `execve`? | [`tecnica/01-cpio.md`](tecnica/01-cpio.md) §4.3 | [`../src/cpio.rs`](../src/cpio.rs) (`is_symlink`); `kernel/src/exec/mod.rs` | `execve` tests, `ash-smoke.py` |
+| ¿Cómo se resuelven symlinks del cpio en `execve`? | [`tecnica/01-cpio.md`](tecnica/01-cpio.md) §4.3 | [`../src/cpio.rs`](../src/cpio.rs) (`is_symlink`); `repos/services/src/exec/mod.rs` | `execve` tests, `ash-smoke.py` |
 | ¿Cómo trunco un texto sin partir un codepoint? | [`tecnica/04-texto-terminal.md`](tecnica/04-texto-terminal.md) §3 | [`../src/text.rs`](../src/text.rs) (`truncate_at`) | `truncation_keeps_char_boundaries` |
 | ¿Cómo calculo el ancho de una cadena en terminal? | [`tecnica/04-texto-terminal.md`](tecnica/04-texto-terminal.md) §3 | [`../src/text.rs`](../src/text.rs) (`char_width`, `display_width`) | `widths_cover_narrow_wide_and_combining` |
 | ¿Cómo parseo números con prefijo o separadores? | [`tecnica/04-texto-terminal.md`](tecnica/04-texto-terminal.md) §3 | [`../src/text.rs`](../src/text.rs) (`parse_u64`) | `parses_numbers`, `rejects_invalid_numbers` |
@@ -71,7 +71,7 @@ sin estado global.
 | ¿Qué secuencias SGR se interpretan y cuáles se ignoran? | [`tecnica/04-texto-terminal.md`](tecnica/04-texto-terminal.md) §5.2 | [`../src/term.rs`](../src/term.rs) (`Sgr`, `AnsiColor`) | Tests de SGR y secuencias desconocidas |
 | ¿Dónde añado un módulo o una variante de formato? | `estructura.md` §3 | `../src/<dominio>.rs` | `#[cfg(test)] mod tests` |
 | ¿Por qué `cpio.rs` y `elf.rs` no deben crecer más? | `estructura.md` §3 "Deuda de modularización" | [`../src/cpio.rs`](../src/cpio.rs), [`../src/elf.rs`](../src/elf.rs) | Revisión de tamaño en CI |
-| ¿Qué usa el kernel de este crate hoy? | [`tecnica/05-errores-tests-estado.md`](tecnica/05-errores-tests-estado.md) §9 | `kernel/src/user.rs`, `exec/mod.rs`, `vfs/mod.rs`, `dynamic/mod.rs`, `src/bin/uefi.rs` | Smokes de arranque, KBI y ejecución |
+| ¿Qué usa el kernel de este crate hoy? | [`tecnica/05-errores-tests-estado.md`](tecnica/05-errores-tests-estado.md) §9 | `repos/services/src/user.rs`, `repos/services/src/exec/mod.rs`, `repos/services/src/vfs/mod.rs`, `repos/services/src/dynamic/mod.rs`, `repos/kernel/src/bin/uefi.rs` | Smokes de arranque, KBI y ejecución |
 
 ## Mapa de módulos y entry points
 
@@ -90,7 +90,7 @@ Total: **61 tests de host** (15 PE, 14 cpio, 16 ELF, 9 terminal, 7 texto).
 
 - El crate es `no_std` fuera de tests, usa `alloc` para las estructuras
   dinámicas y declara `#![forbid(unsafe_code)]`. No tiene dependencias, ni
-  siquiera `kernel-abi`; compila aislado para host y para
+  siquiera `kavrion-abi`; compila aislado para host y para
   `x86_64-unknown-none`.
 - `CpioArchive<'a>` presta nombres y datos del slice de entrada; solo la lista
   de entradas usa `alloc`. El parser exige trailer, rechaza padding distinto de
@@ -139,16 +139,16 @@ initramfs y usar `entry.data` sin una copia intermedia.
 
 `kernel` es el único consumidor de este crate:
 
-- `kernel/src/user.rs` usa `CpioArchive` y `Elf64Header::load_segments` para
+- `repos/services/src/user.rs` usa `CpioArchive` y `Elf64Header::load_segments` para
   cargar `init` y construir el stack SysV.
-- `kernel/src/exec/mod.rs` usa `CpioArchive` y `Elf64Header::parse` para
+- `repos/services/src/exec/mod.rs` usa `CpioArchive` y `Elf64Header::parse` para
   resolver el programa y sus symlinks antes de cargar la imagen.
-- `kernel/src/vfs/mod.rs` usa `CpioArchive` para montar el initramfs read-only
+- `repos/services/src/vfs/mod.rs` usa `CpioArchive` para montar el initramfs read-only
   como `CpioFs` en `/usr`, `/lib` y `/lib64`.
-- `kernel/src/dynamic/mod.rs` usa los tipos y constantes ELF para `PT_INTERP`,
+- `repos/services/src/dynamic/mod.rs` usa los tipos y constantes ELF para `PT_INTERP`,
   `ET_DYN`, auxv y el intérprete dinámico; la lógica de placement es del kernel,
   no de `kernel-libs`.
-- `kernel/src/bin/uefi.rs` usa `PeImage::parse` y `KAVRION_INITRD_SECTION`
+- `repos/kernel/src/bin/uefi.rs` usa `PeImage::parse` y `KAVRION_INITRD_SECTION`
   sobre su propio rango `LoadedImage` para preferir el initramfs embebido del
   KBI; si no hay sección, cae al fichero `EFI\BOOT\initramfs.cpio`.
 - `term` y `text` están implementados y probados, pero todavía no tienen un
@@ -164,7 +164,7 @@ del camino de `execve` actual.
 | Host (61) | Cpio válido/truncado/padding/trailer, ELF sintético y carga, PE32/PE32+ con secciones y errores, texto UTF-8/números y terminal/SGR. | `cargo test -p kernel-libs --offline` |
 | Compilación bare-metal | Que el crate compila sin `std` para el target del kernel. | `cargo check -p kernel-libs --target x86_64-unknown-none --offline` |
 | Lint | Ausencia de avisos en el crate y sus tests. | `cargo clippy -p kernel-libs --all-targets --offline -- -D warnings` |
-| Integración externa | Initramfs, `execve`, `CpioFs`, `ld.so`, bash y coreutils a través del kernel. | Smokes de `kernel-tests` |
+| Integración externa | Initramfs, `execve`, `CpioFs`, `ld.so`, bash y coreutils a través del kernel. | Smokes de `repos/tests` |
 
 Comandos de integración, desde la raíz del workspace y con la imagen generada
 antes con `cargo xtask image`:
@@ -186,7 +186,7 @@ python3 repos/tests/qemu/filemap-smoke.py esp
 
 Los smokes de busybox/bash se saltan si falta el fixture correspondiente. Este
 repo no lanza QEMU; la cobertura de hardware y userland pertenece a
-`kernel-tests`.
+`repos/tests` (`kernel-tests`).
 
 ## Límites, deuda y próximos pasos
 
@@ -196,7 +196,7 @@ repo no lanza QEMU; la cobertura de hardware y userland pertenece a
 - `elf` cubre ELF64 little-endian x86_64, `ET_EXEC`/`ET_DYN` y `PT_LOAD`. No
   procesa secciones, símbolos, relocaciones ni COW. `PT_INTERP`, `PT_TLS` y
   `PT_GNU_STACK` se exponen como constantes/cabeceras, pero el cargador
-  dinámico completo vive en `kernel/src/dynamic/mod.rs`.
+  dinámico completo vive en `repos/services/src/dynamic/mod.rs`.
 - `load_segments` no es transaccional: un error del sink deja las escrituras
   anteriores hechas. El preflight evita los errores de formato, no los fallos de
   mapeo del consumidor.
@@ -214,29 +214,32 @@ repo no lanza QEMU; la cobertura de hardware y userland pertenece a
   superan el límite duro de 800. Deben dividirse por responsabilidad antes de
   añadir más código. `src/pe.rs` queda en 421 líneas y sus tests en
   `src/pe/tests.rs` (342), dentro del límite blando.
-- El arranque actual y el camino de `execve` usan cpio y ELF en `CpioFs`,
-  `execve/mod.rs` y el loader dinámico (`dynamic/mod.rs`); el stub UEFI usa
-  `pe` para el KBI. ext4 RO/RW, overlay y particiones viven en
-  `kernel-fs`/`libs/ext4-ro`, no en este crate. La consola y el shell aún no
-  consumen `term` ni `text`.
+- El arranque actual y el camino de `execve` usan cpio y ELF en `CpioFs`
+  (`repos/fs/src/cpio_fs.rs`), `repos/services/src/vfs/mod.rs`,
+  `repos/services/src/exec/mod.rs` y el loader dinámico
+  (`repos/services/src/dynamic/mod.rs`); el stub UEFI usa `pe` para el KBI.
+  ext4 RO/RW, overlay y particiones viven en `repos/fs` (`kernel-fs`) y
+  `libs/ext4-ro`, no en este crate. La consola y el shell aún no consumen
+  `term` ni `text`.
 
 ## Documentos relacionados y reglas de dependencia
 
 Dentro del workspace, por nombre:
 
-- `kernel/docs/` (portal en `kernel/docs/README.md`): uso de cpio/ELF en
-  `user`, `exec/mod.rs`, `vfs/mod.rs` y `dynamic/mod.rs`, y de `pe` en el stub
-  UEFI (`src/bin/uefi.rs`).
-- `kernel-fs/docs/README.md`: VFS y filesystems que consumen las entradas cpio
+- `repos/kernel/docs/` (portal en `repos/kernel/docs/README.md`): uso de cpio/ELF
+  en `repos/services/src/user.rs`, `repos/services/src/exec/mod.rs`,
+  `repos/services/src/vfs/mod.rs` y `repos/services/src/dynamic/mod.rs`, y de
+  `pe` en el stub UEFI (`repos/kernel/src/bin/uefi.rs`).
+- `repos/fs/docs/README.md`: VFS y filesystems que consumen las entradas cpio
   a través del kernel.
-- `kernel-tests/userland/README.md` y `kernel-tests/qemu/README.md`: fixtures
+- `repos/tests/userland/README.md` y `repos/tests/qemu/README.md`: fixtures
   cpio/ELF, constructor KBI (`build-kbi.sh`) y smokes de userland.
 - [`docs/estado-y-roadmap.md`](../../../docs/estado-y-roadmap.md),
   [`docs/estructura.md`](../../../docs/estructura.md) y
   [`docs/build-y-pruebas.md`](../../../docs/build-y-pruebas.md): estado del
   workspace, organización y validación.
-- [`kernel/docs/tecnica/03-memoria-y-page-cache.md`](../../kernel/docs/tecnica/03-memoria-y-page-cache.md)
-  y [`kernel/docs/tecnica/01-arranque-y-abi.md`](../../kernel/docs/tecnica/01-arranque-y-abi.md):
+- [`repos/kernel/docs/tecnica/03-memoria-y-page-cache.md`](../../kernel/docs/tecnica/03-memoria-y-page-cache.md)
+  y [`repos/kernel/docs/tecnica/01-arranque-y-abi.md`](../../kernel/docs/tecnica/01-arranque-y-abi.md):
   loader dinámico, `execve` y contexto de ELF/cpio.
 - [`libs/README.md`](../../../libs/README.md): convención de extracción de
   librerías puras y candidatos fuera de este crate.
@@ -248,7 +251,7 @@ kernel-libs -> (nada)
 kernel -> kernel-libs (cpio/ELF en userland; pe en el stub UEFI; term/text aún sin consumidor)
 ```
 
-`kernel-libs` no depende de `kernel-abi`, `kernel-core`, `kernel-fs` ni de
+`kernel-libs` no depende de `kavrion-abi`, `kernel-core`, `kernel-fs` ni de
 crates externos. No hay ciclos y el crate debe poder compilar y testear aislado.
 
 ## Cómo mantener este índice
@@ -261,7 +264,7 @@ crates externos. No hay ciclos y el crate debe poder compilar y testear aislado.
    §2/§4/§6, los tests de casos válidos y truncados, y este índice.
 4. Si el contrato del KBI cambia (nombre de sección, flags o VMA), actualiza
    [`tecnica/03-pe-kbi.md`](tecnica/03-pe-kbi.md) §6,
-   `kernel-tests/qemu/build-kbi.sh` y la documentación de `kernel`.
+   `repos/tests/qemu/build-kbi.sh` y la documentación de `kernel`.
 5. Si `term` o `text` empiezan a usarse en el kernel, actualiza la sección de
    integración y los smokes asociados.
 6. Verifica los enlaces relativos (`../src/...`, `../README.md`, `tecnica.md`,
