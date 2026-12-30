@@ -10,7 +10,7 @@ SGR básico.
 La carpeta separa tres responsabilidades: este índice (navegación),
 `tecnica.md` (índice de las páginas de diseño, validaciones y errores) y
 `estructura.md` (árbol, límites y dónde añadir módulos). El código está en
-`src/`; los 61 tests de host viven en
+`src/`; los 62 tests de host viven en
 `#[cfg(test)] mod tests` de cada módulo y en `src/pe/tests.rs`; el subcrate
 `kma/` añade 38 tests host propios. No hay tests de guest en este repo.
 
@@ -84,7 +84,7 @@ sin estado global.
 | `text` | [`../src/text.rs`](../src/text.rs) | Helpers puros de UTF-8, ancho, truncado, espacios, números y escape. | `utf8_len`, `truncate_at`, `char_width`, `display_width`, `split_whitespace`, `parse_u64`, `escape`, `escape_into` | 7 |
 | `term` | [`../src/term.rs`](../src/term.rs) | Rejilla de pantalla, cursor, wrapping diferido, scroll, scrollback acotado y SGR básico. | `Terminal::{new, write_str, put_char, line, row_text, cursor, sgr, scrollback_len, scrollback_line, scrollback_lines}`, `Sgr`, `AnsiColor`, `TermError`, `TAB_STOP`, `MAX_CELLS` | 9 |
 
-Total: **61 tests de host** (15 PE, 14 cpio, 16 ELF, 9 terminal, 7 texto).
+Total: **62 tests de host** (15 PE, 14 cpio, 16 ELF, 9 terminal, 7 texto).
 
 ## Superficie pública y contratos estables
 
@@ -270,3 +270,5 @@ crates externos. No hay ciclos y el crate debe poder compilar y testear aislado.
 6. Verifica los enlaces relativos (`../src/...`, `../README.md`, `tecnica.md`,
    `tecnica/`, `estructura.md`). No uses rutas absolutas locales ni datos de
    entorno.
+
+Actualización 2026-12-30: 62 tests (61 unitarios + `tests/parser_fuzz.rs` de fuzz determinista de parsers).

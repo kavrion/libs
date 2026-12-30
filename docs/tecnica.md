@@ -1,6 +1,6 @@
 # kernel-libs — documentación técnica
 
-**Versión:** 0.3 · **Estado:** implementado en host, 61 tests
+**Versión:** 0.3 · **Estado:** implementado en host, 62 tests
 
 Documentación relacionada: [`interfaces.md`](interfaces.md) (API), [`estado-y-roadmap.md`](estado-y-roadmap.md) (estado),
 [`estructura.md`](estructura.md) (árbol y límites) y
