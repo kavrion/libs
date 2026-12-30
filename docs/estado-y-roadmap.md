@@ -4,7 +4,7 @@ Detalle canónico: [§8 Pruebas](tecnica/05-errores-tests-estado.md#8-pruebas) y
 
 ## Estado
 
-Implementado y probado en host con 61 tests del crate base (15 PE, 14 cpio,
+Implementado y probado en host con 62 tests del crate base (15 PE, 14 cpio,
 16 ELF, 9 terminal, 7 texto) y 38 del subcrate `kma`:
 
 - Cpio newc: parseo de cabeceras `070701`, nombres NUL y UTF-8, alineación a

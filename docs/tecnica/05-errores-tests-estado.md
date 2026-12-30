@@ -25,7 +25,7 @@ cargo test -p kernel-libs --offline
 cargo clippy -p kernel-libs --all-targets --offline -- -D warnings
 ```
 
-Cobertura actual: 61 tests de host (15 PE, 14 cpio, 16 ELF, 9 terminal,
+Cobertura actual: 62 tests de host (15 PE, 14 cpio, 16 ELF, 9 terminal,
 7 texto).
 
 - PE: imágenes sintéticas PE32 y PE32+, búsqueda de `.kavrion` y `.text`,

@@ -4,7 +4,7 @@ Bibliotecas puras de kernel: cpio newc, ELF64 (parseo, validación y carga),
 PE/COFF para el KBI, parser KMA, texto UTF-8 y modelo de terminal. Sin
 dependencias externas, sin `unsafe` y utilizables en kernel y en tests de host.
 
-Estado: implementado y probado en host con 61 tests del crate base y 38 del
+Estado: implementado y probado en host con 62 tests del crate base y 38 del
 subcrate `kma`.
 
 | Documento | Contenido |

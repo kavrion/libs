@@ -111,7 +111,7 @@ hace al añadir responsabilidades, según el estándar del workspace.
 - Tests de host del crate: en `#[cfg(test)] mod tests` de cada módulo (el
   parser PE los tiene en `src/pe/tests.rs` para mantener `pe.rs` bajo el
   límite blando); se ejecutan con `cargo test -p kernel-libs --offline`.
-- Cobertura actual: 61 tests (15 PE, 14 cpio, 16 ELF, 9 terminal, 7 texto).
+- Cobertura actual: 62 tests (15 PE, 14 cpio, 16 ELF, 9 terminal, 7 texto).
 - Tests de integración con el kernel (cargador de initramfs, `execve`, mapeo de
   páginas): en el crate que integra y en `repos/tests`, no aquí.
 - No hay carpeta `tests/` ni tests de guest en este repo. Si añades un test de
@@ -138,3 +138,7 @@ hace al añadir responsabilidades, según el estándar del workspace.
 El crate no genera imágenes, binarios ni fixtures. Si un cambio necesita un
 artefacto de prueba, debe vivir en el repo que lo consume (`repos/tests`), no
 en `kernel-libs`.
+
+## Tests de host (actualización 2026-12-30)
+
+La suite suma **62 tests**: 61 unitarios + `tests/parser_fuzz.rs` (mutación/truncado determinista de cpio, ELF64, PE, texto y terminal). No hay dependencias externas ni `unsafe`.
